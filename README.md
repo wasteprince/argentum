@@ -1,96 +1,177 @@
-# Argentum
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <img src=".github/assets/banner-light.svg" alt="Argentum — TLS reverse proxy для VPN-нод и сайтов" width="100%">
+</picture>
 
-[![CI](https://github.com/wasteprince/argentum/actions/workflows/ci.yml/badge.svg)](https://github.com/wasteprince/argentum/actions/workflows/ci.yml)
+[![Релиз](https://img.shields.io/github/v/release/wasteprince/argentum?label=релиз&color=555)](https://github.com/wasteprince/argentum/releases/latest)
+[![Тесты](https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=тесты)](https://github.com/wasteprince/argentum/actions/workflows/ci.yml)
+[![Лицензия](https://img.shields.io/badge/лицензия-MIT-555)](LICENSE)
 
-> Full documentation (in Russian): [ДОКУМЕНТАЦИЯ.md](ДОКУМЕНТАЦИЯ.md). Settings, every one
-> explained: [settings.conf](settings.conf).
->
-> Modes are the server's job — `mode node` (a VPN node), `site`, `balancer`, `stream` — each with
-> its own values for every setting and its own ways with upstreams; several at once with
-> `<mode>_hosts` lines. `argentum modes` shows every mode's values side by side.
+**Русский** · [English](README.en.md)
 
-A TLS reverse proxy for VPN nodes and websites (the binary is `argentum`). It reads one config
-format, its own: **argentum.conf** — short, with what Caddyfile, nginx.conf (NGINX Plus
-included) and haproxy.cfg could say between them — and issues and renews its certificates
-itself.
+Argentum — reverse proxy с TLS для VPN-нод и сайтов. Один статический бинарник, свой формат
+конфига (`argentum.conf`) и встроенный выпуск сертификатов Let's Encrypt, включая wildcard через
+Cloudflare.
 
-```
-look caddy
-tls cloudflare example.com          # example.com + *.example.com, renewed by itself
-compress zstd gzip
+- [Установка](#установка)
+- [Пример](#пример)
+- [Сертификаты](#сертификаты)
+- [VPN-нода](#vpn-нода)
+- [Возможности](#возможности)
+- [Производительность](#производительность)
+- [Команды](#команды)
+- [Сборка](#сборка)
+- [Документация](#документация)
 
-site vpn.example.com {
-    route /api/video/ { grpc h2c://127.0.0.1:7443 }
-    route = /assets/v3/connect { proxy 127.0.0.1:1443 }
-    proxy 127.0.0.1:8088
-}
-```
+## Установка
 
-## Install
+Linux x86_64 или aarch64, с systemd:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wasteprince/argentum/main/install.sh | sudo sh
 ```
 
-Linux x86_64 / aarch64, a static binary and a systemd unit; or Docker:
-`ghcr.io/wasteprince/argentum`. The full guide (in Russian): [INSTALL.md](INSTALL.md).
-Binaries: [Releases](https://github.com/wasteprince/argentum/releases).
+Скрипт ставит бинарник в `/usr/local/bin`, создаёт `/etc/argentum/settings.conf` и юнит
+`argentum.service`. Повторный запуск обновляет бинарник, конфиги не трогает.
 
-## Certificates: three ways
+Docker (amd64, arm64):
 
-| `tls` line | What |
+```bash
+docker run -d --name argentum --network host \
+  -v ./argentum:/etc/argentum -v ./data:/data \
+  ghcr.io/wasteprince/argentum
+```
+
+Архивы под каждую архитектуру — в [Releases](https://github.com/wasteprince/argentum/releases).
+Установка вручную, Docker Compose, переход с nginx и Caddy — в [INSTALL.md](INSTALL.md).
+
+## Пример
+
+`/etc/argentum/argentum.conf`:
+
+```nginx
+look nginx
+
+site example.com www.example.com {
+    tls letsencrypt
+    root /var/www/html
+    files
+}
+
+site app.example.com {
+    tls letsencrypt
+    proxy 127.0.0.1:3000
+}
+```
+
+```bash
+argentum validate && sudo systemctl enable --now argentum
+```
+
+Порт 80 отвечает редиректом на HTTPS, сертификаты выпускаются и продлеваются сами.
+
+## Сертификаты
+
+| `tls` | |
 |---|---|
-| `tls /path/fullchain.pem /path/privkey.pem` | Your own files, read again when they change. |
-| `tls letsencrypt` | Let's Encrypt over HTTP-01 (port 80) for the site's names. |
-| `tls cloudflare [DOMAIN]` | Let's Encrypt over DNS-01 through Cloudflare's API: wildcards too. The token goes in `/etc/argentum/.env` (`CLOUDFLARE_API_TOKEN=…`, see `.env.example`). |
+| `tls /path/fullchain.pem /path/privkey.pem` | Свои файлы. Перечитываются при изменении. |
+| `tls letsencrypt` | Let's Encrypt, HTTP-01. Нужен доступный порт 80. |
+| `tls cloudflare example.com` | Let's Encrypt, DNS-01 через API Cloudflare: `example.com` и `*.example.com`. Токен — `CLOUDFLARE_API_TOKEN` в `/etc/argentum/.env`. |
 
-Issued certificates live in `/data/acme` and are renewed 30 days before they end (a third of
-their life at most), swapped in without a restart; checked every 10 minutes and at once on
-`argentum reload`; `argentum certs` shows them. Settings: `acme_email`, `acme_ca`
-(`letsencrypt`, `staging`, a URL), `acme_dir`, `acme_renew_days`, `env_file`.
+Продление — за 30 дней до истечения (не больше трети срока); проверка каждые 10 минут и сразу
+после `argentum reload`. Новый сертификат подменяется без перезапуска. До первого выпуска сайт
+отдаёт временный самоподписанный. Состояние — `argentum certs`.
 
-## What it does
+## VPN-нода
 
-- TLS 1.3/1.2 (rustls, aws-lc), the certificate by SNI, read again when the files change; client
-  certificates; HTTP/1.1, HTTP/2 and HTTP/3.
-- Sites and routes (`=`, `^`, regex and prefix, as nginx picks them; `match` on method, header,
-  host), a script (`set`, `if`, `rewrite`, `return`), `map`, `geo`, `split`.
-- `proxy` to HTTP/1.1, h2c (Xray's xhttp and gRPC: streams pass as they come, trailers included),
-  TLS, unix sockets, WebSocket; groups with NGINX Plus's balancing, health checks, sticky
-  cookies, queues, retries, rate and connection limits, its API and Prometheus metrics.
-- Files (`root`, `try`, `alias`, `browse`), FastCGI/PHP, SCGI, uwsgi, a disk cache, basic auth,
-  `auth-request`, `mirror`, `replace`.
-- `stream`: TCP and UDP, by the TLS hello's name without decrypting, the PROXY protocol both ways.
-- Looks like Argentum, Caddy, nginx or HAProxy from outside (`look`).
-- No logs but errors, each kind at most once a second; no files.
-- A worker per CPU, each with its own sockets on the ports (SO_REUSEPORT), as HAProxy.
+Режим `node` рассчитан на Xray на той же машине: долгие туннели, много потоков в одном соединении.
 
-Anything it does not understand is an error with its file and line: a config never runs
-half-applied.
+```nginx
+look caddy
+tls cloudflare example.com
+compress zstd gzip
 
-## Commands
+site vpn.example.com {
+    route /api/video/ { grpc h2c://127.0.0.1:7443 }                       # gRPC
+    route = /api/v1/sync /api/v1/sync/* { proxy h2c://127.0.0.1:10443 }   # XHTTP
+    route = /assets/v3/connect { proxy 127.0.0.1:1443 }                   # WebSocket
+    proxy 127.0.0.1:8088
+}
+```
 
-    argentum run      [--config /etc/argentum/argentum.conf] [--https-port 443] [--http-port 80] [--workers N]
-    argentum validate [--config ...]
-    argentum reload   [--config ...]     checks it, then the running one reads it (SIGHUP)
-    argentum certs    [--config ...]     the certificates it issues: names, days left
-    argentum adapt    [--config ...]     the sites' hosts as JSON
+Потоки XHTTP и gRPC передаются без буферизации, с трейлерами. UDP 443 занимается только при
+включённом HTTP/3, поэтому на том же порту может работать Hysteria.
 
-## Build
+## Возможности
 
-    docker build -t argentum .            # a static binary (musl) on Alpine
-    cargo test                            # unit tests and end to end over TLS
+**TLS и протоколы.** TLS 1.3 и 1.2 (rustls, aws-lc), выбор сертификата по SNI, клиентские
+сертификаты; HTTP/1.1, HTTP/2, HTTP/3.
 
-## Measured (a 6-core node, each proxy held to 2 CPUs, the same config and upstream)
+**Маршрутизация.** Сайты и маршруты `=`, `^`, регулярные выражения и префиксы в порядке nginx;
+`match` по методу, заголовку, хосту и пути; `set`, `if`, `rewrite`, `return`, `map`, `geo`,
+`split`; переменные nginx.
 
-|                                     | Caddy 2.11            | Argentum              |
-|-------------------------------------|-----------------------|-----------------------|
-| 4 GB over 200 h2 streams            | 2470 Mbit/s, 21.6 CPU s | 3236 Mbit/s, 13.6 CPU s |
-| new TLS connections                 | 1346/s, ~10 ms CPU each | 1873/s, ~5.7 ms CPU each |
-| memory                              | 760–860 MB            | 27–30 MB              |
+**Проксирование.** HTTP/1.1, h2c, TLS, unix-сокеты, WebSocket, gRPC. Группы серверов с
+балансировкой NGINX Plus (round-robin, least-conn, least-time, ip-hash, consistent hash,
+random-two), health checks, sticky cookies, очереди, повторы, лимиты частоты и соединений, API и
+метрики Prometheus. PROXY protocol v1/v2 в обе стороны.
 
-`cargo run --release --example bench -- sink|streams|handshakes` is the bench.
+**Файлы и приложения.** `root`, `alias`, `try`, `browse`, `error-page`; FastCGI/PHP, SCGI, uwsgi;
+дисковый кэш, basic auth, `auth-request`, `mirror`, `replace`, сжатие zstd и gzip.
 
-## License
+**Stream.** TCP и UDP, маршрутизация по имени из TLS ClientHello без расшифровки.
 
-MIT — see [LICENSE](LICENSE).
+**Внешний вид.** `look caddy | nginx | haproxy` — заголовки и страницы ошибок как у выбранного
+сервера.
+
+**Режимы.** `node`, `site`, `balancer`, `stream` — у каждого свои значения настроек; несколько
+режимов на одном сервере задаются строками `<режим>_hosts`.
+
+**Эксплуатация.** Ошибка в конфиге сообщается с файлом и строкой, наполовину конфиг не
+применяется. `reload` без обрыва соединений. Воркер на ядро с собственными сокетами
+(SO_REUSEPORT). В лог пишутся только ошибки.
+
+## Производительность
+
+6 ядер, каждому прокси выделено 2 CPU, одинаковые конфигурация и upstream.
+
+| | Caddy 2.11 | Argentum |
+|---|---:|---:|
+| 4 ГБ через 200 потоков HTTP/2 | 2470 Мбит/с | 3236 Мбит/с |
+| CPU на передачу | 21.6 с | 13.6 с |
+| Новые TLS-соединения | 1346/с | 1873/с |
+| CPU на рукопожатие | ~10 мс | ~5.7 мс |
+| Память | 760–860 МБ | 27–30 МБ |
+
+Бенчмарк: `cargo run --release --example bench -- sink|streams|handshakes`.
+
+## Команды
+
+```
+argentum run        запуск
+argentum validate   проверить конфиги
+argentum reload     проверить и применить без обрыва соединений
+argentum certs      выпущенные сертификаты и сроки
+argentum settings   действующие режимы и значения настроек
+argentum defaults   settings.conf со значениями по умолчанию
+argentum adapt      хосты сайтов в JSON
+argentum version    версия
+```
+
+## Сборка
+
+```bash
+cargo build --release      # target/release/argentum
+cargo test                 # модульные и сквозные тесты
+docker build -t argentum . # статический бинарник (musl) в образе Alpine
+```
+
+## Документация
+
+- [INSTALL.md](INSTALL.md) — установка и первые шаги
+- [ДОКУМЕНТАЦИЯ.md](ДОКУМЕНТАЦИЯ.md) — полный справочник по `argentum.conf`
+- [settings.conf](settings.conf) — все настройки с пояснениями
+
+## Лицензия
+
+[MIT](LICENSE)

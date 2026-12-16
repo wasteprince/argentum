@@ -23,7 +23,7 @@ jobs:
       - name: Pack
         run: |
           mkdir pkg
-          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md INSTALL.md LICENSE pkg/
+          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md README.en.md INSTALL.md LICENSE pkg/
           tar -czf argentum-linux-${{ matrix.arch }}.tar.gz -C pkg .
       - uses: actions/upload-artifact@v4
         with:
