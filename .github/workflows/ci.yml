@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: rust:1-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - run: apk add --no-cache musl-dev gcc g++ make cmake perl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            target
+          key: ci-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --release

@@ -1,0 +1,15 @@
+# Argentum в Docker. Рядом с этим файлом: argentum/argentum.conf (сайты),
+# argentum/settings.conf (необязательно; без него — значения по умолчанию),
+# argentum/.env (токен Cloudflare для `tls cloudflare`, права 600).
+services:
+  argentum:
+    image: ghcr.io/wasteprince/argentum:latest
+    container_name: argentum
+    restart: unless-stopped
+    # Сеть хоста: реальные адреса клиентов и порты 80/443 (и UDP 443 для HTTP/3) без NAT.
+    network_mode: host
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }
+    volumes:
+      - ./argentum:/etc/argentum
+      - ./data:/data        # выпущенные сертификаты (acme_dir /data/acme)

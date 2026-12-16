@@ -1,0 +1,19 @@
+[Unit]
+Description=Argentum TLS reverse proxy
+Documentation=https://github.com/wasteprince/argentum
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/local/bin/argentum validate
+ExecStart=/usr/local/bin/argentum run
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
+TimeoutStopSec=10
+LimitNOFILE=1048576
+Restart=always
+RestartSec=2
+# Порты 80/443 без root-прав у процесса не нужны: он стартует от root, как nginx.
+
+[Install]
+WantedBy=multi-user.target

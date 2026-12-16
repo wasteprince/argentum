@@ -1,0 +1,5 @@
+target
+.env
+*.pem
+/data
+.DS_Store
