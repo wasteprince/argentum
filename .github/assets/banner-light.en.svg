@@ -9,7 +9,6 @@
     <text x="120" y="194" font-size="14" fill="#59636e" text-anchor="middle" letter-spacing="2">SILVER</text>
   </g>
   <line x1="240" y1="50" x2="240" y2="210" stroke="#d1d9e0" stroke-width="1"/>
-  <text x="280" y="128" font-size="76" font-weight="600" fill="#1f2328" letter-spacing="-2">Argentum</text>
-  <text x="283" y="174" font-size="24" fill="#59636e">TLS reverse proxy for VPN nodes and websites</text>
-  <text x="283" y="208" font-size="15" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="0.5">HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC · WebSocket · ACME</text>
+  <text x="280" y="138" font-size="76" font-weight="600" fill="#1f2328" letter-spacing="-2">Argentum</text>
+  <text x="283" y="186" font-size="24" fill="#59636e">TLS reverse proxy for VPN nodes and websites</text>
 </svg>
