@@ -67,14 +67,14 @@ sudo systemctl daemon-reload
 ## 4. Docker
 
 Образ: `ghcr.io/wasteprince/argentum` (amd64 и arm64): бинарник и `settings.conf` по умолчанию,
-без оболочки и пакетов. Теги: `0.2.1` — эта версия, `0.2` — последняя 0.2.x, `latest` — последняя.
+без оболочки и пакетов. Теги: `0.2.2` — эта версия, `0.2` — последняя 0.2.x, `latest` — последняя.
 Каждый образ подписан сборкой релиза (cosign, без ключа) и несёт SBOM и происхождение сборки:
 
 ```bash
-cosign verify ghcr.io/wasteprince/argentum:0.2.1 \
+cosign verify ghcr.io/wasteprince/argentum:0.2.2 \
   --certificate-identity-regexp '^https://github.com/wasteprince/argentum/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/wasteprince/argentum:0.2.1 --repo wasteprince/argentum
+gh attestation verify oci://ghcr.io/wasteprince/argentum:0.2.2 --repo wasteprince/argentum
 ```
 
 Пример — [deploy/docker-compose.yml](deploy/docker-compose.yml):
