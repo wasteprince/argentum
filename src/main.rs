@@ -292,6 +292,14 @@ fn raise_nofile(want: u64) {
     }
 }
 
+/// No transparent huge pages for the process: where the system gives them to all
+/// (transparent_hugepage/enabled: always), a few KB used in each 2 MB keep the whole of it.
+fn no_huge_pages() {
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
+    }
+}
+
 fn run(a: Args) {
     // A reload asked for while starting (the ports open before the signal loop runs) would end
     // the process by default: the config is being read fresh anyway, so it is ignored till then.
@@ -299,6 +307,7 @@ fn run(a: Args) {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGUSR1, libc::SIG_IGN);
     }
+    no_huge_pages();
     raise_nofile(tuning::get().open_files);
     let (cfg, certs) = match load(&a) {
         Ok(x) => x,

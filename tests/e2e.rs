@@ -2574,9 +2574,11 @@ async fn stub_status_on_a_socket() {
     let now = nums(&unix_get(&sock, "/any/path").await);
     assert_eq!(now[0], 1, "the tunnel is a connection: {now:?}");
     assert!(now[1] >= 2 && now[2] == now[1] && now[3] >= 2, "{now:?}");
+    assert_eq!((now[4], now[5]), (1, 0), "an open tunnel is being written, not waiting: {now:?}");
     drop(tunnel);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(nums(&unix_get(&sock, "/").await)[0], 0);
+    let last = nums(&unix_get(&sock, "/").await);
+    assert_eq!((last[0], last[4], last[5]), (0, 0, 0), "{last:?}");
     drop(p);
 }
 
