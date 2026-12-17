@@ -1,27 +1,79 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.en.svg">
-  <img src=".github/assets/banner-light.en.svg" alt="Argentum — TLS reverse proxy for VPN nodes and websites" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.en.svg">
+    <img src=".github/assets/banner-light.en.svg" alt="Argentum — a TLS reverse proxy for VPN nodes and websites" width="100%">
+  </picture>
+</p>
 
-[![Release](https://img.shields.io/github/v/release/wasteprince/argentum?color=555)](https://github.com/wasteprince/argentum/releases/latest)
-[![Tests](https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=tests)](https://github.com/wasteprince/argentum/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-555)](LICENSE)
+<p align="center">
+  <a href="https://github.com/wasteprince/argentum/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/wasteprince/argentum?label=release&color=38bdf8&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=tests&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/pkgs/container/argentum"><img alt="Docker" src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white&style=flat-square"></a>
+  <a href="INSTALL.md#4-docker"><img alt="Sigstore" src="https://img.shields.io/badge/signed-Sigstore-7c3aed?style=flat-square"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-static%20musl-dea584?logo=rust&logoColor=black&style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-6e7681?style=flat-square"></a>
+</p>
 
-[Русский](README.md) · **English**
+<p align="center">
+  <b>One static binary</b> · <b>a config of its own</b> · <b>Let's Encrypt built in</b>
+  <br>
+  <a href="#install">Install</a> ·
+  <a href="#example">Example</a> ·
+  <a href="#vpn-node">VPN node</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="ДОКУМЕНТАЦИЯ.md">Docs</a> ·
+  <a href="README.md">Русский</a>
+</p>
 
 Argentum is a TLS reverse proxy for VPN nodes and websites. One static binary, a config format of
 its own (`argentum.conf`), and built-in Let's Encrypt certificates, wildcards through Cloudflare
 included.
 
-- [Install](#install)
-- [Example](#example)
-- [Certificates](#certificates)
-- [VPN node](#vpn-node)
-- [Features](#features)
-- [Performance](#performance)
-- [Commands](#commands)
-- [Building](#building)
-- [Documentation](#documentation)
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**🔐 TLS that looks after itself**<br>
+Let's Encrypt over HTTP-01, wildcards through Cloudflare. Renewed and swapped in without a
+restart.
+
+</td>
+<td width="33%" valign="top">
+
+**🛰️ Made for VPN nodes**<br>
+XHTTP, gRPC and WebSocket to Xray unbuffered; HTTP/3 with BBR; a `node` mode for long tunnels.
+
+</td>
+<td width="33%" valign="top">
+
+**⚡ Fast and light**<br>
+Faster than Caddy on streams and handshakes, with a small fraction of its memory. A worker per
+core.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🧭 nginx-style routing**<br>
+`=`, `^`, regexes, `map`, `geo`, `rewrite`, nginx variables — in a short config.
+
+</td>
+<td valign="top">
+
+**🛡️ No surprises**<br>
+Errors come with file and line; a config is never half-applied. `reload` keeps connections.
+
+</td>
+<td valign="top">
+
+**📦 Signed releases**<br>
+An amd64/arm64 image without a shell, signed with Sigstore, with an SBOM and build provenance.
+
+</td>
+</tr>
+</table>
 
 ## Install
 
@@ -39,8 +91,11 @@ Docker (amd64, arm64):
 ```bash
 docker run -d --name argentum --network host \
   -v ./argentum:/etc/argentum -v ./data:/data \
-  ghcr.io/wasteprince/argentum
+  ghcr.io/wasteprince/argentum:0.2
 ```
+
+The image is the binary alone, signed by the release build (Sigstore); how to check it is in
+[INSTALL.md](INSTALL.md#4-docker).
 
 Archives for each architecture are on [Releases](https://github.com/wasteprince/argentum/releases).
 Manual installation, Docker Compose and moving over from nginx or Caddy are covered in
@@ -137,6 +192,14 @@ Only errors are logged.
 
 6 cores, 2 CPUs allotted to each proxy, identical configuration and upstream.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/bench-dark.en.svg">
+  <img src=".github/assets/bench-light.en.svg" alt="Argentum and Caddy 2.11: throughput, handshakes, CPU, memory" width="100%">
+</picture>
+
+<details>
+<summary>The numbers</summary>
+
 | | Caddy 2.11 | Argentum |
 |---|---:|---:|
 | 4 GB over 200 HTTP/2 streams | 2470 Mbit/s | 3236 Mbit/s |
@@ -144,6 +207,8 @@ Only errors are logged.
 | New TLS connections | 1346/s | 1873/s |
 | CPU per handshake | ~10 ms | ~5.7 ms |
 | Memory | 760–860 MB | 27–30 MB |
+
+</details>
 
 Benchmark: `cargo run --release --example bench -- sink|streams|handshakes`.
 

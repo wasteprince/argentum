@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="368" viewBox="0 0 880 368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+  <defs><linearGradient id="ag" gradientUnits="userSpaceOnUse" x1="300" y1="0" x2="790" y2="0"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#38bdf8"/></linearGradient></defs>
+  <rect x="0" y="0" width="880" height="368" rx="16" fill="#ffffff" stroke="#d8dee4"/>
+<rect x="28" y="22" width="14" height="14" rx="4" fill="#afb8c1"/><text x="50" y="34" font-size="15" fill="#59636e">Caddy 2.11</text>
+<rect x="150" y="22" width="14" height="14" rx="4" fill="url(#ag)"/><text x="172" y="34" font-size="15" fill="#1f2328" font-weight="600">Argentum</text>
+<text x="28" y="74" font-size="16" fill="#1f2328" font-weight="600">4 ГБ через 200 потоков HTTP/2</text>
+<text x="28" y="96" font-size="13" fill="#59636e">Мбит/с · больше — лучше</text>
+<rect x="300" y="60" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="60" width="352.6" height="16" rx="8" fill="#afb8c1"/>
+<text x="662.6" y="73" font-size="14" fill="#59636e" font-weight="400">2470</text>
+<rect x="300" y="82" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="82" width="462.0" height="16" rx="8" fill="url(#ag)"/>
+<text x="772.0" y="95" font-size="14" fill="#1f2328" font-weight="600">3236</text>
+<text x="28" y="152" font-size="16" fill="#1f2328" font-weight="600">Новые TLS-соединения</text>
+<text x="28" y="174" font-size="13" fill="#59636e">в секунду · больше — лучше</text>
+<rect x="300" y="138" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="138" width="332.0" height="16" rx="8" fill="#afb8c1"/>
+<text x="642.0" y="151" font-size="14" fill="#59636e" font-weight="400">1346</text>
+<rect x="300" y="160" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="160" width="462.0" height="16" rx="8" fill="url(#ag)"/>
+<text x="772.0" y="173" font-size="14" fill="#1f2328" font-weight="600">1873</text>
+<text x="28" y="230" font-size="16" fill="#1f2328" font-weight="600">CPU на передачу 4 ГБ</text>
+<text x="28" y="252" font-size="13" fill="#59636e">секунд · меньше — лучше</text>
+<rect x="300" y="216" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="216" width="462.0" height="16" rx="8" fill="#afb8c1"/>
+<text x="772.0" y="229" font-size="14" fill="#59636e" font-weight="400">21.6</text>
+<rect x="300" y="238" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="238" width="290.9" height="16" rx="8" fill="url(#ag)"/>
+<text x="600.9" y="251" font-size="14" fill="#1f2328" font-weight="600">13.6</text>
+<text x="28" y="308" font-size="16" fill="#1f2328" font-weight="600">Память</text>
+<text x="28" y="330" font-size="13" fill="#59636e">МБ · меньше — лучше</text>
+<rect x="300" y="294" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="294" width="462.0" height="16" rx="8" fill="#afb8c1"/>
+<text x="772.0" y="307" font-size="14" fill="#59636e" font-weight="400">760–860</text>
+<rect x="300" y="316" width="462" height="16" rx="8" fill="#eef1f5"/>
+<rect x="300" y="316" width="16.1" height="16" rx="8" fill="url(#ag)"/>
+<text x="326.1" y="329" font-size="14" fill="#1f2328" font-weight="600">27–30</text>
+</svg>
