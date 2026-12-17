@@ -502,6 +502,36 @@ pub fn metrics() -> String {
 
 /// Runs the API where settings.conf's api_listen says: `host:port` or `unix:/path`.
 pub fn start(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
+    listen(rt, "api_listen", at, None, serve)
+}
+
+/// nginx's stub_status, word for word:
+/// the client connections open now (HTTP/3's too), those accepted and handled, the requests so
+/// far; Writing: requests being answered, Waiting: connections between requests.
+pub fn stub_status() -> String {
+    let open = crate::server::OPEN.load(Relaxed) as u64 + crate::server::H3_OPEN.load(Relaxed) as u64;
+    let accepted = crate::server::ACCEPTED.load(Relaxed) + crate::server::H3_ACCEPTED.load(Relaxed);
+    let handled = accepted.saturating_sub(crate::server::DROPPED.load(Relaxed));
+    let current = crate::proxy::CURRENT.load(Relaxed);
+    format!("Active connections: {open} \nserver accepts handled requests\n {accepted} {handled} {} \nReading: 0 Writing: {current} Waiting: {} \n", crate::proxy::REQUESTS.load(Relaxed), open.saturating_sub(current))
+}
+
+/// stub_status where settings.conf's status_listen says, for any path: a Unix socket anyone may
+/// open (0666), one left by a process that did not stop cleanly taken away first.
+pub fn start_status(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
+    listen(rt, "status_listen", at, Some(0o666), |_req| async {
+        let mut r = Response::new(Full::new(Bytes::from(stub_status())));
+        r.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain"));
+        Ok::<_, std::convert::Infallible>(r)
+    })
+}
+
+/// HTTP/1.1 on `host:port` or `unix:/path` (a Unix socket of this mode), on the runtime given.
+fn listen<F, Fut>(rt: &tokio::runtime::Handle, what: &str, at: &str, mode: Option<u32>, svc: F) -> Result<(), String>
+where
+    F: Fn(Request<Incoming>) -> Fut + Copy + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Resp, std::convert::Infallible>> + Send + 'static,
+{
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     let at = at.to_string();
@@ -510,28 +540,32 @@ pub fn start(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::remove_file(path);
-        let l = std::os::unix::net::UnixListener::bind(path).map_err(|e| format!("api_listen {at}: {e}"))?;
+        let l = std::os::unix::net::UnixListener::bind(path).map_err(|e| format!("{what} {at}: {e}"))?;
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).map_err(|e| format!("{what} {at}: {e}"))?;
+        }
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         rt.spawn(async move {
             let Ok(l) = tokio::net::UnixListener::from_std(l) else { return };
             loop {
                 let Ok((s, _)) = l.accept().await else { continue };
                 tokio::spawn(async move {
-                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), service_fn(serve)).await;
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), service_fn(svc)).await;
                 });
             }
         });
         return Ok(());
     }
-    let addr: std::net::SocketAddr = at.parse().map_err(|_| format!("api_listen {at}: host:port or unix:/path"))?;
-    let l = std::net::TcpListener::bind(addr).map_err(|e| format!("api_listen {at}: {e}"))?;
+    let addr: std::net::SocketAddr = at.parse().map_err(|_| format!("{what} {at}: host:port or unix:/path"))?;
+    let l = std::net::TcpListener::bind(addr).map_err(|e| format!("{what} {at}: {e}"))?;
     l.set_nonblocking(true).map_err(|e| e.to_string())?;
     rt.spawn(async move {
         let Ok(l) = tokio::net::TcpListener::from_std(l) else { return };
         loop {
             let Ok((s, _)) = l.accept().await else { continue };
             tokio::spawn(async move {
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), service_fn(serve)).await;
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), service_fn(svc)).await;
             });
         }
     });
@@ -541,6 +575,16 @@ pub fn start(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stub_status_as_nginx_writes_it() {
+        // What a collector of nginx's counters looks for.
+        let re = regex::Regex::new(r"(?s)Active connections:\s*(\d+).*?\n\s*(\d+)\s+(\d+)\s+(\d+)\s*\nReading:\s*(\d+)\s+Writing:\s*(\d+)\s+Waiting:\s*(\d+)").unwrap();
+        let text = stub_status();
+        let g = re.captures(&text).unwrap_or_else(|| panic!("{text:?}"));
+        assert_eq!(g.len(), 8);
+        assert!(text.starts_with("Active connections: ") && text.contains("\nserver accepts handled requests\n "), "{text:?}");
+    }
 
     #[test]
     fn iso_times() {

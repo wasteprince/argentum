@@ -23,6 +23,9 @@ mod config;
 mod encode;
 mod files;
 mod h3;
+mod h3cc;
+mod busy;
+mod h3io;
 mod limits;
 mod log;
 mod proxy;
@@ -309,6 +312,9 @@ fn run(a: Args) {
     let local = cfg.https_local;
     let mut https_port = a.https_port.or(cfg.https_port).unwrap_or(if local { 0 } else { 443 });
     let http_port = a.http_port.or(cfg.http_port).unwrap_or(80);
+    // `listen 127.0.0.1:4000 http`: the main plain port on loopback alone, unless the command
+    // line moved it.
+    let http_local = cfg.http_local && Some(http_port) == cfg.http_port;
     let first_sockets = wanted_sockets(&a, &cfg);
     // No sites (HAProxy's mode tcp alone): no TLS port, the ports are the sockets'.
     let serve_https = !cfg.sites.is_empty();
@@ -349,7 +355,7 @@ fn run(a: Args) {
             }
         }
         let mut http = Vec::new();
-        for (port, local) in std::iter::once((http_port, false)).filter(|(p, _)| *p > 0).chain(http_more.iter().copied()) {
+        for (port, local) in std::iter::once((http_port, http_local)).filter(|(p, _)| *p > 0).chain(http_more.iter().copied()) {
             http.push(server::listener(port, local).unwrap_or_else(|e| {
                 log::info(&format!("Error: port {port}: {e}"));
                 std::process::exit(1);
@@ -396,6 +402,12 @@ fn run(a: Args) {
     if let Some(at) = tuning::get().api_listen.clone() {
         match api::start(&sockets_handle, &at) {
             Ok(()) => log::info(&format!("API on {at}{}", if tuning::get().api_write { ", writes on" } else { "" })),
+            Err(e) => log::info(&format!("Error: {e}")),
+        }
+    }
+    if let Some(at) = tuning::get().status_listen.clone() {
+        match api::start_status(&sockets_handle, &at) {
+            Ok(()) => log::info(&format!("stub_status on {at}")),
             Err(e) => log::info(&format!("Error: {e}")),
         }
     }
@@ -458,6 +470,22 @@ fn run(a: Args) {
             }
         }
         running.close_all(&sockets_handle);
+        // stop_grace: no new connections (the listeners close, HTTP/3 takes none), the open ones
+        // told to finish and given this long; a second signal ends it at once.
+        let grace = tuning::get().stop_grace;
+        if !grace.is_zero() {
+            server::stop();
+            let open = || server::OPEN.load(std::sync::atomic::Ordering::Relaxed) + server::H3_OPEN.load(std::sync::atomic::Ordering::Relaxed) + sockets::OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            log::info(&format!("stopping: {} connections, {}s at most", open(), grace.as_secs()));
+            let end = tokio::time::Instant::now() + grace;
+            while open() > 0 && tokio::time::Instant::now() < end {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = term.recv() => break,
+                    _ = int.recv() => break,
+                }
+            }
+        }
     });
     if let Some(p) = pidfile {
         std::fs::remove_file(p).ok();

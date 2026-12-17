@@ -457,13 +457,18 @@ pub struct Config {
     /// TLS ports listened on 127.0.0.1 alone (nginx's `listen 127.0.0.1:5000 ssl`).
     pub https_local_ports: Vec<u16>,
     /// The ports that take a PROXY header (nginx's `listen ... proxy_protocol`); none: every port
-    /// of the front's proxy_protocol.
+    /// of the front's proxy_protocol, the header optional there.
     pub pp_ports: Vec<u16>,
+    /// Those of pp_ports where a connection may come without the header (`proxy-protocol
+    /// optional`); on the others it is closed without a word.
+    pub pp_optional: Vec<u16>,
     /// HTTP/3 (QUIC) on these UDP ports, 127.0.0.1 alone if true (nginx's `listen ... quic`,
     /// Caddy's `protocols h3`).
     pub quic_ports: Vec<(u16, bool)>,
     /// 0: no plain HTTP port.
     pub http_port: Option<u16>,
+    /// The plain HTTP port is on 127.0.0.1 alone (`listen 127.0.0.1:4000 http`).
+    pub http_local: bool,
     /// What port 80 answers; none: Caddy's 308 to https.
     pub redirect: Option<Respond>,
     /// Unix sockets the sites listen on.
@@ -541,6 +546,11 @@ pub fn merge(list: Vec<(String, Config)>) -> Result<Config, String> {
                 out.pp_ports.push(p);
             }
         }
+        for p in c.pp_optional.iter().copied() {
+            if !out.pp_optional.contains(&p) {
+                out.pp_optional.push(p);
+            }
+        }
         // Plain ports of their own (nginx's servers without ssl, HAProxy's plain binds).
         for l in c.http_listens.iter().copied() {
             if out.http_listens.iter().any(|x| x.0 == l.0) {
@@ -569,6 +579,9 @@ pub fn merge(list: Vec<(String, Config)>) -> Result<Config, String> {
             }
         }
         // Plain HTTP: 0 is none, unset is the default (80) for a config with sites on a port.
+        if out.http_port.filter(|p| *p != 0).is_none() && c.http_port.filter(|p| *p != 0).is_some() {
+            out.http_local = c.http_local;
+        }
         out.http_port = match (out.http_port.filter(|p| *p != 0), c.http_port.filter(|p| *p != 0)) {
             (Some(x), Some(y)) if x != y => return Err(format!("plain HTTP on port {x} and {y}: Argentum serves one")),
             (Some(x), _) | (None, Some(x)) => Some(x),
@@ -613,6 +626,20 @@ pub fn merge(list: Vec<(String, Config)>) -> Result<Config, String> {
     }
     out.https_local = any_sites && local && out.https_port.is_none();
     Ok(out)
+}
+
+impl Config {
+    /// Whether a connection to this port takes a PROXY header: none (`None`), one it may come
+    /// without (`Some(false)`), or one it must have (`Some(true)`). `own`: the port the Unix
+    /// sockets feed.
+    pub fn proxy_protocol_at(&self, port: u16, own: u16) -> Option<bool> {
+        self.front.proxy_protocol.as_ref()?;
+        if self.pp_ports.is_empty() {
+            return Some(false);
+        }
+        let at = |p: &u16| *p == port || (*p == 0 && port == own);
+        self.pp_ports.iter().any(at).then(|| !self.pp_optional.iter().any(at))
+    }
 }
 
 /// A Unix socket's address in any of the forms in use, as `unix:/path` or `unix:@name`:

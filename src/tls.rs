@@ -126,38 +126,140 @@ impl ResolvesServerCert for Resolver {
 static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 static TLS12_UP: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
-pub fn server_config(resolver: Arc<Resolver>, h1: bool, h2: bool) -> Arc<rustls::ServerConfig> {
+/// A TLS config with every group of settings.conf's tls_groups, and one with each group alone.
+/// rustls picks a group by a rank of its own (P-384 before X25519, whatever the order, and a
+/// HelloRetryRequest for it when the client sent a share of X25519 alone); so the group is chosen
+/// from the client's hello first (sni::Groups::choose) and the config of that group alone does
+/// the handshake. Each comes with the cipher suites in three orders (Suites): the client's, as
+/// OpenSSL takes them (nginx, HAProxy), or Go's (Caddy). They share their tickets and session
+/// cache: a session resumes in any of them.
+pub struct Configs<T = Arc<rustls::ServerConfig>> {
+    pub all: T,
+    pub order: Vec<crate::tuning::Group>,
+    pub one: Vec<(crate::tuning::Group, Suites, T)>,
+}
+
+/// Whose order of cipher suites a handshake takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suites {
+    /// The client's, as OpenSSL's servers take it by default.
+    Client,
+    /// Go's (crypto/tls, Caddy's): AES-128-GCM, AES-256-GCM, ChaCha20, where the client puts
+    /// AES-GCM first of the suites Go knows.
+    Aes,
+    /// Go's otherwise: ChaCha20 first.
+    Chacha,
+}
+
+impl Suites {
+    const ALL: [Suites; 3] = [Suites::Client, Suites::Aes, Suites::Chacha];
+
+    /// The order a hello gets: the client's where the proxy looks like nginx or HAProxy, Go's
+    /// otherwise.
+    pub fn of(hello: &crate::sni::Groups) -> Suites {
+        use crate::proxy::Look;
+        match crate::proxy::look() {
+            Look::Nginx | Look::Haproxy => Suites::Client,
+            _ if hello.aes => Suites::Aes,
+            _ => Suites::Chacha,
+        }
+    }
+
+    /// Go's preference lists (cipherSuitesPreferenceOrder and defaultCipherSuitesTLS13, and
+    /// their NoAES), of the suites rustls has.
+    fn order(self) -> &'static [u16] {
+        match self {
+            Suites::Client => &[],
+            Suites::Aes => &[0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8],
+            Suites::Chacha => &[0x1303, 0x1301, 0x1302, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030],
+        }
+    }
+}
+
+impl Configs {
+    /// Makes them with `make(provider, versions)`, a config as it should be but for those.
+    pub fn new(make: impl Fn(Arc<rustls::crypto::CryptoProvider>, &'static [&'static rustls::SupportedProtocolVersion]) -> rustls::ServerConfig) -> Configs {
+        let order = crate::tuning::get().tls_groups.clone();
+        let versions = if crate::tuning::get().tls_min_version >= 13 { TLS13_ONLY } else { TLS12_UP };
+        let all = make(provider(order.iter().map(|g| g.kx()).collect(), Suites::Client), versions);
+        let mut one = Vec::new();
+        for g in &order {
+            // The hybrid is TLS 1.3's alone.
+            let v = if matches!(g, crate::tuning::Group::X25519Mlkem768) { TLS13_ONLY } else { versions };
+            for s in Suites::ALL {
+                let mut c = make(provider(vec![g.kx()], s), v);
+                c.ignore_client_order = s != Suites::Client;
+                c.ticketer = all.ticketer.clone();
+                c.session_storage = all.session_storage.clone();
+                one.push((*g, s, Arc::new(c)));
+            }
+        }
+        Configs { all: Arc::new(all), order, one }
+    }
+}
+
+impl<T: Clone> Configs<T> {
+    /// The config for a hello's groups and suites (none read: every group, rustls's choice, the
+    /// client's order).
+    pub fn get(&self, hello: Option<&crate::sni::Groups>) -> T {
+        let Some(h) = hello else { return self.all.clone() };
+        let Some(g) = h.choose(&self.order) else { return self.all.clone() };
+        let s = Suites::of(h);
+        self.one.iter().find(|(x, y, _)| *x == g && *y == s).map(|(_, _, c)| c.clone()).unwrap_or_else(|| self.all.clone())
+    }
+
+    /// The same configs made into another kind (QUIC's).
+    pub fn map<U>(&self, f: impl Fn(&T) -> Result<U, String>) -> Result<Configs<U>, String> {
+        let mut one = Vec::new();
+        for (g, s, c) in &self.one {
+            one.push((*g, *s, f(c)?));
+        }
+        Ok(Configs { all: f(&self.all)?, order: self.order.clone(), one })
+    }
+}
+
+/// A provider of these groups alone, its cipher suites in this order.
+pub fn provider(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, suites: Suites) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut p = rustls::crypto::aws_lc_rs::default_provider();
+    p.kx_groups = groups;
+    let order = suites.order();
+    if !order.is_empty() {
+        p.cipher_suites.sort_by_key(|c| order.iter().position(|x| *x == u16::from(c.suite())).unwrap_or(usize::MAX));
+    }
+    Arc::new(p)
+}
+
+pub fn server_config(resolver: Arc<Resolver>, h1: bool, h2: bool) -> Arc<Configs> {
     server_config_with(resolver, h1, h2, None)
 }
 
-fn server_config_with(resolver: Arc<Resolver>, h1: bool, h2: bool, ask: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>) -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let b = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(if crate::tuning::get().tls_min_version >= 13 { TLS13_ONLY } else { TLS12_UP })
-        .expect("TLS versions");
-    let b = match ask {
-        Some(v) => b.with_client_cert_verifier(v),
-        None => b.with_no_client_auth(),
-    };
-    let mut c = b.with_cert_resolver(resolver);
-    let mut alpn = Vec::new();
-    if h2 {
-        alpn.push(b"h2".to_vec());
-    }
-    if h1 {
-        alpn.push(b"http/1.1".to_vec());
-    }
-    c.alpn_protocols = alpn;
-    // Resumption, both ways: tickets (stateless) and a cache of sessions.
+fn server_config_with(resolver: Arc<Resolver>, h1: bool, h2: bool, ask: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>) -> Arc<Configs> {
     let tn = crate::tuning::get();
-    if tn.tls_tickets {
-        if let Ok(t) = rustls::crypto::aws_lc_rs::Ticketer::new() {
-            c.ticketer = t;
+    // Resumption, both ways: tickets (stateless) and a cache of sessions; the same in every config.
+    let ticketer = if tn.tls_tickets { rustls::crypto::aws_lc_rs::Ticketer::new().ok() } else { None };
+    let storage: Arc<dyn rustls::server::StoresServerSessions> = if tn.tls_session_cache > 0 { rustls::server::ServerSessionMemoryCache::new(tn.tls_session_cache) } else { Arc::new(rustls::server::NoServerSessionStorage {}) };
+    Arc::new(Configs::new(|provider, versions| {
+        let b = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).expect("TLS versions");
+        let b = match ask.clone() {
+            Some(v) => b.with_client_cert_verifier(v),
+            None => b.with_no_client_auth(),
+        };
+        let mut c = b.with_cert_resolver(resolver.clone());
+        let mut alpn = Vec::new();
+        if h2 {
+            alpn.push(b"h2".to_vec());
         }
-    }
-    c.session_storage = if tn.tls_session_cache > 0 { rustls::server::ServerSessionMemoryCache::new(tn.tls_session_cache) } else { Arc::new(rustls::server::NoServerSessionStorage {}) };
-    c.max_early_data_size = 0;
-    Arc::new(c)
+        if h1 {
+            alpn.push(b"http/1.1".to_vec());
+        }
+        c.alpn_protocols = alpn;
+        if let Some(t) = &ticketer {
+            c.ticketer = t.clone();
+        }
+        c.session_storage = storage.clone();
+        c.max_early_data_size = 0;
+        c
+    }))
 }
 
 /// The client side, to an https upstream.
@@ -208,7 +310,7 @@ use rustls::DistinguishedName;
 
 /// A site that asks for client certificates: its TLS config, the check of the chain.
 pub struct SiteTls {
-    pub config: Arc<rustls::ServerConfig>,
+    pub config: Arc<Configs>,
     pub check: Option<Arc<dyn ClientCertVerifier>>,
     pub mode: ClientMode,
 }

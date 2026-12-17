@@ -4,8 +4,11 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use regex::Regex;
 
 use crate::config::{Net, Respond};
@@ -83,9 +86,13 @@ pub struct Geo {
     pub nets: Vec<(Net, String)>,
     /// `ranges`: from, to (inclusive).
     pub ranges: Vec<(IpAddr, IpAddr, String)>,
-    /// The networks by prefix length, longest first: a lookup is a hash a length, not a scan of
-    /// thousands of networks.
-    pub index: Vec<(bool, u8, HashMap<u128, String>)>,
+    /// `list FILE VALUE`: files of networks, each with its value.
+    pub lists: Vec<(PathBuf, String)>,
+    /// `delete NET`: taken out of the networks and the lists.
+    pub deleted: Vec<Net>,
+    /// The networks and the lists' made one table, swapped whole when a list changes: a lookup
+    /// reads it without a lock or a copy.
+    pub live: Arc<Live>,
 }
 
 /// An address as a number, and whether it is IPv4.
@@ -105,17 +112,248 @@ fn masked(v: u128, v4: bool, bits: u8) -> u128 {
     }
 }
 
-impl Geo {
-    /// Make the index of its networks.
-    pub fn finish(&mut self) {
-        let mut by: HashMap<(bool, u8), HashMap<u128, String>> = HashMap::new();
-        for (n, v) in &self.nets {
-            let (v4, a) = num(n.addr);
-            by.entry((v4, n.bits)).or_default().insert(masked(a, v4, n.bits), v.clone());
+/// A network as a key: its family, length and first address.
+fn key(n: &Net) -> (bool, u8, u128) {
+    let (v4, a) = num(n.addr);
+    let bits = n.bits.min(if v4 { 32 } else { 128 });
+    (v4, bits, masked(a, v4, bits))
+}
+
+/// A geo's networks as sorted ranges of addresses that do not overlap, each with its value: a
+/// lookup is a binary search, whatever the number of networks and their lengths.
+#[derive(Debug, Default)]
+pub struct Table {
+    v4: Vec<(u128, u128, u32)>,
+    v6: Vec<(u128, u128, u32)>,
+    values: Vec<String>,
+}
+
+impl Table {
+    /// The table of networks; of the same network written twice, the later.
+    fn build(nets: &[(Net, &str)]) -> Table {
+        let mut t = Table::default();
+        let mut idx: HashMap<&str, u32> = HashMap::new();
+        let mut by: HashMap<(bool, u8, u128), u32> = HashMap::new();
+        for (n, v) in nets {
+            let vi = *idx.entry(v).or_insert_with(|| {
+                t.values.push(v.to_string());
+                t.values.len() as u32 - 1
+            });
+            by.insert(key(n), vi);
         }
-        let mut index: Vec<(bool, u8, HashMap<u128, String>)> = by.into_iter().map(|((v4, b), m)| (v4, b, m)).collect();
-        index.sort_by_key(|x| std::cmp::Reverse(x.1));
-        self.index = index;
+        let mut all: Vec<(bool, u128, u128, u8, u32)> = by
+            .into_iter()
+            .map(|((v4, bits, a), vi)| {
+                let width: u32 = if v4 { 32 } else { 128 };
+                let span = if bits as u32 >= width { 0 } else { u128::MAX >> (128 - width + bits as u32) };
+                (v4, a, a + span, bits, vi)
+            })
+            .collect();
+        // Outer networks before the inner ones they hold.
+        all.sort_unstable_by_key(|x| (x.0, x.1, x.3));
+        flatten(all.iter().filter(|x| x.0).map(|x| (x.1, x.2, x.4)), &mut t.v4);
+        flatten(all.iter().filter(|x| !x.0).map(|x| (x.1, x.2, x.4)), &mut t.v6);
+        t.v4.shrink_to_fit();
+        t.v6.shrink_to_fit();
+        t
+    }
+
+    fn get(&self, ip: IpAddr) -> Option<&str> {
+        let (v4, a) = num(ip);
+        let segs = if v4 { &self.v4 } else { &self.v6 };
+        let i = segs.partition_point(|s| s.1 < a);
+        segs.get(i).filter(|s| s.0 <= a).map(|s| self.values[s.2 as usize].as_str())
+    }
+
+    /// Its ranges.
+    pub fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+}
+
+/// Nested networks (sorted by start, outer first) as ranges that do not overlap: an inner one
+/// cuts its outer one in two.
+fn flatten(nets: impl Iterator<Item = (u128, u128, u32)>, out: &mut Vec<(u128, u128, u32)>) {
+    fn push(out: &mut Vec<(u128, u128, u32)>, s: u128, e: u128, v: u32) {
+        if let Some(last) = out.last_mut() {
+            if last.2 == v && last.1.checked_add(1) == Some(s) {
+                last.1 = e;
+                return;
+            }
+        }
+        out.push((s, e, v));
+    }
+    // The networks open, innermost last (their end, their value); the first address not yet out
+    // (none: past the last address there is).
+    fn close(open: &mut Vec<(u128, u32)>, cur: &mut Option<u128>, out: &mut Vec<(u128, u128, u32)>, before: Option<u128>) {
+        while let Some(&(e, v)) = open.last() {
+            if before.is_some_and(|s| e >= s) {
+                break;
+            }
+            if let Some(c) = *cur {
+                if c <= e {
+                    push(out, c, e, v);
+                }
+            }
+            *cur = e.checked_add(1);
+            open.pop();
+        }
+    }
+    let mut open: Vec<(u128, u32)> = Vec::new();
+    let mut cur: Option<u128> = Some(0);
+    for (s, e, v) in nets {
+        close(&mut open, &mut cur, out, Some(s));
+        if let (Some(&(_, ov)), Some(c)) = (open.last(), cur) {
+            if c < s {
+                push(out, c, s - 1, ov);
+            }
+        }
+        cur = Some(s);
+        open.push((e, v));
+    }
+    close(&mut open, &mut cur, out, None);
+}
+
+/// A geo's table and what it is made of, kept up to date with its lists.
+#[derive(Debug, Default)]
+pub struct Live {
+    table: ArcSwap<Table>,
+    nets: Vec<(Net, String)>,
+    lists: Vec<(PathBuf, String)>,
+    deleted: Vec<Net>,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// The files as they were when read.
+    read: Vec<Option<Stamp>>,
+    /// As they were at the poll before: a change is read once it has held still for a poll.
+    last: Vec<Option<Stamp>>,
+}
+
+/// A file as it is now (none: not there).
+type Stamp = (std::time::SystemTime, u64, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+
+/// A list file's networks: an address or a network a line, `#` to the end of a line a comment.
+/// A missing file is an empty list; a line that is neither is left out (and said once).
+pub fn read_list(p: &Path) -> Vec<Net> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            crate::log::error("geo list", &format!("{}: {e}", p.display()));
+            return Vec::new();
+        }
+    };
+    let mut bad = 0usize;
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let l = l.split('#').next().unwrap_or("").trim();
+        if l.is_empty() {
+            continue;
+        }
+        match Net::parse(l) {
+            Some(n) => out.push(n),
+            None => bad += 1,
+        }
+    }
+    if bad > 0 {
+        crate::log::error("geo list", &format!("{}: {bad} lines are not addresses or networks: left out", p.display()));
+    }
+    out
+}
+
+impl Live {
+    fn new(nets: Vec<(Net, String)>, lists: Vec<(PathBuf, String)>, deleted: Vec<Net>) -> Arc<Live> {
+        let live = Live { table: ArcSwap::default(), nets, lists, deleted, seen: Mutex::default() };
+        let stamps: Vec<Option<Stamp>> = live.lists.iter().map(|(p, _)| stamp(p)).collect();
+        live.table.store(Arc::new(live.make()));
+        *live.seen.lock() = Seen { read: stamps.clone(), last: stamps };
+        let live = Arc::new(live);
+        if !live.lists.is_empty() {
+            watch(&live);
+        }
+        live
+    }
+
+    /// The table of the block's own networks over the lists as they are now.
+    fn make(&self) -> Table {
+        let lists: Vec<(Vec<Net>, &str)> = self.lists.iter().map(|(p, v)| (read_list(p), v.as_str())).collect();
+        let mut all: Vec<(Net, &str)> = Vec::with_capacity(lists.iter().map(|l| l.0.len()).sum::<usize>() + self.nets.len());
+        for (nets, v) in &lists {
+            all.extend(nets.iter().map(|n| (*n, *v)));
+        }
+        all.extend(self.nets.iter().map(|(n, v)| (*n, v.as_str())));
+        if !self.deleted.is_empty() {
+            let gone: std::collections::HashSet<(bool, u8, u128)> = self.deleted.iter().map(key).collect();
+            all.retain(|(n, _)| !gone.contains(&key(n)));
+        }
+        Table::build(&all)
+    }
+
+    /// Reads the lists again if a file changed and has held still since the poll before.
+    fn poll(&self) {
+        let now: Vec<Option<Stamp>> = self.lists.iter().map(|(p, _)| stamp(p)).collect();
+        let mut seen = self.seen.lock();
+        let still = now == seen.last;
+        seen.last = now.clone();
+        if now == seen.read || !still {
+            return;
+        }
+        let t = self.make();
+        let names: Vec<String> = self.lists.iter().map(|(p, _)| p.display().to_string()).collect();
+        crate::log::detail(&format!("geo: {} read again: {} ranges", names.join(", "), t.len()));
+        self.table.store(Arc::new(t));
+        seen.read = now;
+    }
+}
+
+/// How often the lists are looked at: a change is read within two of these.
+pub const POLL: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// The geos with lists, looked at by a thread of their own (started by the first list).
+fn watch(live: &Arc<Live>) {
+    static W: OnceLock<Mutex<Vec<Weak<Live>>>> = OnceLock::new();
+    let mut first = false;
+    let w = W.get_or_init(|| {
+        first = true;
+        Mutex::new(Vec::new())
+    });
+    w.lock().push(Arc::downgrade(live));
+    if first {
+        let spawned = std::thread::Builder::new().name("geo-lists".into()).spawn(move || loop {
+            std::thread::sleep(POLL);
+            let alive: Vec<Arc<Live>> = {
+                let mut g = w.lock();
+                g.retain(|l| l.strong_count() > 0);
+                g.iter().filter_map(Weak::upgrade).collect()
+            };
+            for l in alive {
+                l.poll();
+            }
+        });
+        if let Err(e) = spawned {
+            crate::log::error("geo list", &format!("no thread to watch the lists: {e}"));
+        }
+    }
+}
+
+impl Geo {
+    /// A geo with nothing in it yet.
+    pub fn new(source: String) -> Geo {
+        Geo { source, default: String::new(), nets: Vec::new(), ranges: Vec::new(), lists: Vec::new(), deleted: Vec::new(), live: Arc::default() }
+    }
+
+    /// Makes its table, the lists read now, and has the lists watched.
+    pub fn finish(&mut self) {
+        self.live = Live::new(self.nets.clone(), self.lists.clone(), self.deleted.clone());
     }
 }
 
@@ -198,20 +436,20 @@ impl<'a> Env<'a> {
             return self.args.as_deref().unwrap_or("").split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == a).map(|(_, v)| v.to_string())).unwrap_or_default();
         }
         if self.depth < 16 {
-            if let Some(m) = self.defs.maps.get(name) {
-                let m = m.clone();
+            // The config's maps and geos are borrowed, never copied: they may hold big lists.
+            let defs: &'a Defs = self.defs;
+            if let Some(m) = defs.maps.get(name) {
                 self.depth += 1;
-                let v = self.map(&m);
+                let v = self.map(m);
                 self.depth -= 1;
                 self.user.insert(name.to_string(), v.clone());
                 return v;
             }
-            if let Some(g) = self.defs.geos.get(name) {
-                let g = g.clone();
+            if let Some(g) = defs.geos.get(name) {
                 self.depth += 1;
                 let src = if g.source.is_empty() { self.builtin.builtin("remote_addr") } else { self.render(&g.source) };
                 self.depth -= 1;
-                let v = geo(&g, &src);
+                let v = geo(g, &src);
                 self.user.insert(name.to_string(), v.clone());
                 return v;
             }
@@ -413,29 +651,7 @@ impl<'a> Env<'a> {
 pub fn geo(g: &Geo, addr: &str) -> String {
     let Ok(ip) = addr.trim().parse::<IpAddr>() else { return g.default.clone() };
     let ip = crate::config::canon(ip);
-    if !g.index.is_empty() {
-        let (v4, a) = num(ip);
-        for (iv4, bits, m) in &g.index {
-            if *iv4 == v4 {
-                if let Some(v) = m.get(&masked(a, v4, *bits)) {
-                    return v.clone();
-                }
-            }
-        }
-        for (a, b, v) in &g.ranges {
-            if ip >= *a && ip <= *b {
-                return v.clone();
-            }
-        }
-        return g.default.clone();
-    }
-    let mut best: Option<(&str, u8)> = None;
-    for (n, v) in &g.nets {
-        if n.contains(ip) && best.is_none_or(|(_, b)| n.bits > b) {
-            best = Some((v, n.bits));
-        }
-    }
-    if let Some((v, _)) = best {
+    if let Some(v) = g.live.table.load().get(ip) {
         return v.to_string();
     }
     for (a, b, v) in &g.ranges {
@@ -475,10 +691,12 @@ mod tests {
         let mut exact = HashMap::new();
         exact.insert("443".to_string(), "$rn_xff_first".to_string());
         d.maps.insert("rn_client_ip".into(), Map { source: "$server_port".into(), default: "$remote_addr".into(), hostnames: false, exact, wild: vec![], res: vec![] });
-        d.geos.insert("in".into(), Geo { source: "$rn_client_ip".into(), default: "0".into(), nets: vec![(Net::parse("1.2.0.0/16").unwrap(), "1".into()), (Net::parse("1.2.3.0/24").unwrap(), "2".into())], ranges: vec![], index: vec![] });
-        let mut indexed = d.geos["in"].clone();
-        indexed.finish();
-        assert_eq!((geo(&indexed, "1.2.3.4"), geo(&indexed, "1.2.9.9"), geo(&indexed, "9.9.9.9")), ("2".into(), "1".into(), "0".into()));
+        let mut g = Geo::new("$rn_client_ip".into());
+        g.default = "0".into();
+        g.nets = vec![(Net::parse("1.2.0.0/16").unwrap(), "1".into()), (Net::parse("1.2.3.0/24").unwrap(), "2".into())];
+        g.finish();
+        assert_eq!((geo(&g, "1.2.3.4"), geo(&g, "1.2.9.9"), geo(&g, "9.9.9.9")), ("2".into(), "1".into(), "0".into()));
+        d.geos.insert("in".into(), g);
         d.maps.insert("site".into(), Map { source: "$host".into(), default: "none".into(), hostnames: true, exact: HashMap::new(), wild: vec![(".example.com".into(), "ex".into())], res: vec![] });
         let b = builtin;
         let mut e = Env::new(&d, &b, "/".into(), None);
@@ -509,5 +727,116 @@ mod tests {
         let mut e = Env::new(&d, &b, "/x".into(), None);
         assert!(matches!(e.run(&ops), Outcome::Again));
         assert_eq!(e.uri, "/a/x");
+    }
+
+    /// A tiny random source for the tests (xorshift).
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn the_table_is_the_longest_match() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..40 {
+            // Networks in a small space, so they nest and touch; the same network twice now and then.
+            let mut nets: Vec<(Net, String)> = Vec::new();
+            for i in 0..(5 + round * 3) {
+                let a = (rng(&mut seed) % 4096) as u32 | 0x0a00_0000;
+                let bits = 20 + (rng(&mut seed) % 13) as u8;
+                let v = if round % 2 == 0 { format!("v{}", i % 3) } else { format!("v{i}") };
+                nets.push((Net { addr: IpAddr::V4(a.into()), bits }, v));
+            }
+            if round % 5 == 0 {
+                nets.push((Net::parse("0.0.0.0/0").unwrap(), "all".into()));
+                nets.push((Net::parse("::/0").unwrap(), "all6".into()));
+                nets.push((Net::parse("2001:db8::/32").unwrap(), "doc".into()));
+                nets.push((Net::parse("2001:db8::1/128").unwrap(), "one".into()));
+                nets.push((Net::parse("255.255.255.255/32").unwrap(), "last".into()));
+            }
+            let mut g = Geo::new(String::new());
+            g.default = "none".into();
+            g.nets = nets.clone();
+            g.finish();
+            let want = |ip: IpAddr| {
+                // The longest network that holds it; of two the same, the later.
+                let mut best: Option<(&str, u8)> = None;
+                for (n, v) in &nets {
+                    if n.contains(ip) && best.is_none_or(|(_, b)| n.bits >= b) {
+                        best = Some((v, n.bits));
+                    }
+                }
+                best.map(|b| b.0).unwrap_or("none").to_string()
+            };
+            let mut probes: Vec<IpAddr> = (0..600).map(|_| IpAddr::V4((((rng(&mut seed) % 8192) as u32) | 0x0a00_0000).into())).collect();
+            probes.extend(["0.0.0.0", "255.255.255.255", "255.255.255.254", "2001:db8::1", "2001:db8::2", "::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::ffff:10.0.0.1"].iter().map(|s| s.parse::<IpAddr>().unwrap()));
+            for ip in probes {
+                assert_eq!(geo(&g, &ip.to_string()), want(crate::config::canon(ip)), "{ip} in round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn lists_are_read_again_when_they_change() {
+        let dir = std::env::temp_dir().join(format!("argentum-geo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.lst"), dir.join("missing.lst"));
+        std::fs::write(&a, "# a list\n\n1.2.3.0/24\n5.6.7.8 # one address\nnot an address\n2001:db8::/32\n").unwrap();
+        let _ = std::fs::remove_file(&b);
+        let mut g = Geo::new(String::new());
+        g.default = "0".into();
+        g.lists = vec![(a.clone(), "a".into()), (b.clone(), "b".into())];
+        // The block's own line is over the list's; delete takes a list's network out.
+        g.nets = vec![(Net::parse("1.2.3.4/32").unwrap(), "own".into())];
+        g.deleted = vec![Net::parse("2001:db8::/32").unwrap()];
+        g.finish();
+        let look = |g: &Geo| ["1.2.3.9", "1.2.3.4", "5.6.7.8", "2001:db8::1", "9.9.9.9"].map(|ip| geo(g, ip));
+        assert_eq!(look(&g), ["a", "own", "a", "0", "0"]);
+        // A change is read on the second poll that sees it the same.
+        std::fs::write(&b, "9.9.9.0/24\n").unwrap();
+        g.live.poll();
+        assert_eq!(geo(&g, "9.9.9.9"), "0");
+        g.live.poll();
+        assert_eq!(geo(&g, "9.9.9.9"), "b");
+        // A file taken away is an empty list.
+        std::fs::remove_file(&a).unwrap();
+        g.live.poll();
+        g.live.poll();
+        assert_eq!(look(&g), ["0", "own", "0", "0", "b"]);
+        // The thread does it alone, within 2 s; a copy of the config shares the table.
+        let copy = g.clone();
+        std::fs::write(&a, "5.6.7.0/24\n").unwrap();
+        let t = std::time::Instant::now();
+        while geo(&copy, "5.6.7.8") != "a" {
+            assert!(t.elapsed() < std::time::Duration::from_millis(2100), "not read again in 2 s");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_lookup_copies_no_map() {
+        // A map and a geo of many entries: each lookup costs the same as with one.
+        let mut d = Defs::default();
+        let mut g = Geo::new("$remote_addr".into());
+        g.default = "0".into();
+        g.nets = (0..50_000u32).map(|i| (Net { addr: IpAddr::V4((0x0b00_0000 + (i << 8)).into()), bits: 24 }, "1".to_string())).collect();
+        g.finish();
+        d.geos.insert("big".into(), g);
+        let mut exact = HashMap::new();
+        for i in 0..50_000 {
+            exact.insert(format!("k{i}"), "x".to_string());
+        }
+        d.maps.insert("m".into(), Map { source: "$big".into(), default: "$big".into(), hostnames: false, exact, wild: vec![], res: vec![] });
+        let b = builtin;
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            let mut e = Env::new(&d, &b, "/".into(), None);
+            assert_eq!(e.get("m"), "0");
+        }
+        // A copy of the map and the geo each time took ~10 ms a lookup.
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
     }
 }

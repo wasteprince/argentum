@@ -10,13 +10,26 @@ use tokio::net::TcpStream;
 
 const V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 
-/// Reads the PROXY header at the start of the stream, if one is there: the client it names.
-/// Nothing is read past the header, so the TLS handshake that follows is untouched.
-pub async fn read_header(s: &mut TcpStream, wait: Duration) -> io::Result<Option<SocketAddr>> {
+/// What the start of a connection said.
+#[derive(Debug, PartialEq)]
+pub enum Header {
+    /// No header: the connection's first bytes are its own.
+    Missing,
+    /// A header that names no client: LOCAL (the balancer's own health check), UNKNOWN, or an
+    /// address family other than TCP over IPv4 and IPv6. The connection's own address stands, as
+    /// nginx has it.
+    Local,
+    /// The client it names.
+    Client(SocketAddr),
+}
+
+/// Reads the PROXY header at the start of the stream, if one is there. Nothing is read past the
+/// header, so the TLS handshake (or the request) that follows is untouched.
+pub async fn read_header(s: &mut TcpStream, wait: Duration) -> io::Result<Header> {
     tokio::time::timeout(wait, read_inner(s)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no PROXY header in time"))?
 }
 
-async fn read_inner(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
+async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
     // Enough of the start to tell: "PROXY" (v1), the v2 signature, or a TLS record (no header).
     let mut head = [0u8; 12];
     loop {
@@ -30,7 +43,7 @@ async fn read_inner(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
         let k2 = n.min(12);
         let maybe_v2 = head[..k2] == V2_SIG[..k2];
         if !maybe_v1 && !maybe_v2 {
-            return Ok(None);
+            return Ok(Header::Missing);
         }
         if maybe_v1 && n >= v1.len() {
             return read_v1(s).await;
@@ -43,7 +56,7 @@ async fn read_inner(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
     }
 }
 
-async fn read_v1(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
+async fn read_v1(s: &mut TcpStream) -> io::Result<Header> {
     let mut line = Vec::with_capacity(108);
     let mut b = [0u8; 1];
     loop {
@@ -59,17 +72,17 @@ async fn read_v1(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
     let text = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| bad("a PROXY v1 line not text"))?;
     let f: Vec<&str> = text.split(' ').collect();
     match f.get(1) {
-        Some(&"UNKNOWN") => Ok(None),
+        Some(&"UNKNOWN") => Ok(Header::Local),
         Some(&"TCP4") | Some(&"TCP6") if f.len() == 6 => {
             let ip: IpAddr = f[2].parse().map_err(|_| bad("a PROXY v1 address"))?;
             let port: u16 = f[4].parse().map_err(|_| bad("a PROXY v1 port"))?;
-            Ok(Some(SocketAddr::new(ip, port)))
+            Ok(Header::Client(SocketAddr::new(ip, port)))
         }
         _ => Err(bad("a PROXY v1 line")),
     }
 }
 
-async fn read_v2(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
+async fn read_v2(s: &mut TcpStream) -> io::Result<Header> {
     let mut h = [0u8; 16];
     s.read_exact(&mut h).await?;
     if h[..12] != V2_SIG || h[12] >> 4 != 2 {
@@ -78,20 +91,23 @@ async fn read_v2(s: &mut TcpStream) -> io::Result<Option<SocketAddr>> {
     let len = u16::from_be_bytes([h[14], h[15]]) as usize;
     let mut body = vec![0u8; len];
     s.read_exact(&mut body).await?;
-    if h[12] & 0x0f == 0 {
-        return Ok(None); // LOCAL: the balancer's own (a health check)
+    match h[12] & 0x0f {
+        0 => return Ok(Header::Local), // LOCAL: the balancer's own (a health check)
+        1 => {}
+        _ => return Err(bad("a PROXY v2 command")),
     }
     match h[13] >> 4 {
         1 if len >= 12 => {
             let ip = IpAddr::from([body[0], body[1], body[2], body[3]]);
-            Ok(Some(SocketAddr::new(ip, u16::from_be_bytes([body[8], body[9]]))))
+            Ok(Header::Client(SocketAddr::new(ip, u16::from_be_bytes([body[8], body[9]]))))
         }
         2 if len >= 36 => {
             let mut a = [0u8; 16];
             a.copy_from_slice(&body[..16]);
-            Ok(Some(SocketAddr::new(IpAddr::from(a), u16::from_be_bytes([body[32], body[33]]))))
+            Ok(Header::Client(SocketAddr::new(IpAddr::from(a), u16::from_be_bytes([body[32], body[33]]))))
         }
-        _ => Ok(None),
+        1 | 2 => Err(bad("a PROXY v2 address too short")),
+        _ => Ok(Header::Local),
     }
 }
 
@@ -150,7 +166,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
-    async fn through(prefix: &[u8]) -> (Option<SocketAddr>, Vec<u8>) {
+    async fn through(prefix: &[u8]) -> (Header, Vec<u8>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let mut data = prefix.to_vec();
@@ -177,15 +193,27 @@ mod tests {
         let s: SocketAddr = "198.51.100.1:443".parse().unwrap();
         for v in [1, 2] {
             let (got, rest) = through(&header(v, c, s)).await;
-            assert_eq!(got, Some(c), "v{v}");
+            assert_eq!(got, Header::Client(c), "v{v}");
             assert_eq!(&rest, b"\x16\x03\x01hello", "v{v}: the TLS bytes stay");
         }
         let c6: SocketAddr = "[2001:db8::7]:4000".parse().unwrap();
         let s6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        assert_eq!(through(&header(2, c6, s6)).await.0, Some(c6));
-        assert_eq!(through(&header(1, c6, s6)).await.0, Some(c6));
+        assert_eq!(through(&header(2, c6, s6)).await.0, Header::Client(c6));
+        assert_eq!(through(&header(1, c6, s6)).await.0, Header::Client(c6));
         let (got, rest) = through(b"").await;
-        assert_eq!(got, None);
+        assert_eq!(got, Header::Missing);
         assert_eq!(&rest, b"\x16\x03\x01hello");
+        // LOCAL and UNKNOWN: a header, that names nobody.
+        assert_eq!(through(b"PROXY UNKNOWN\r\n").await.0, Header::Local);
+        let mut local = V2_SIG.to_vec();
+        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        let (got, rest) = through(&local).await;
+        assert_eq!(got, Header::Local);
+        assert_eq!(&rest, b"\x16\x03\x01hello");
+        // A v2 header over a Unix socket (Xray's xver from a socket): the same.
+        let mut unix = V2_SIG.to_vec();
+        unix.extend_from_slice(&[0x21, 0x31, 0, 216]);
+        unix.extend_from_slice(&[0u8; 216]);
+        assert_eq!(through(&unix).await.0, Header::Local);
     }
 }

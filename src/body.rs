@@ -1,3 +1,4 @@
+use http_body::Body as _;
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
 
@@ -36,5 +37,364 @@ impl<T: Send + Sync + Unpin + 'static> http_body::Body for Held<T> {
     }
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+/// A body whose data frames that are there already go on as one, up to `max` bytes: a tunnel's
+/// small frames (Xray writes 8 KB at a time) cost a frame, a wakeup and a write each on the
+/// other side. Nothing is waited for: what is not there yet goes when it comes, in order. A
+/// body of a known length is left as it is.
+pub fn coalesce(b: Body, max: usize) -> Body {
+    // A body of a known length (a packet-up's POST) comes whole at once: nothing to win.
+    if b.size_hint().exact().is_some() {
+        return b;
+    }
+    Coalesce { inner: b, max, next: None, done: false }.boxed()
+}
+
+struct Coalesce {
+    inner: Body,
+    max: usize,
+    /// A frame (trailers) or an error that came after the data now going.
+    next: Option<Result<http_body::Frame<Bytes>, BoxError>>,
+    done: bool,
+}
+
+impl http_body::Body for Coalesce {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if let Some(f) = this.next.take() {
+            return Poll::Ready(Some(f));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let first = match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(f))) => match f.into_data() {
+                Ok(d) => d,
+                Err(f) => return Poll::Ready(Some(Ok(f))),
+            },
+            other => return other,
+        };
+        if first.len() >= this.max {
+            return Poll::Ready(Some(Ok(http_body::Frame::data(first))));
+        }
+        let mut joined: Option<bytes::BytesMut> = None;
+        loop {
+            let len = joined.as_ref().map_or(first.len(), |j| j.len());
+            if len >= this.max {
+                break;
+            }
+            match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(f))) => match f.into_data() {
+                    Ok(d) => {
+                        let j = joined.get_or_insert_with(|| {
+                            let mut j = bytes::BytesMut::with_capacity(this.max.max(first.len() + d.len()));
+                            j.extend_from_slice(&first);
+                            j
+                        });
+                        j.extend_from_slice(&d);
+                    }
+                    Err(f) => {
+                        this.next = Some(Ok(f));
+                        break;
+                    }
+                },
+                Poll::Ready(Some(Err(e))) => {
+                    this.next = Some(Err(e));
+                    break;
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        Poll::Ready(Some(Ok(http_body::Frame::data(joined.map_or(first, bytes::BytesMut::freeze)))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.next.is_none() && (self.done || self.inner.is_end_stream())
+    }
+}
+
+/// How much of a tunnel's bytes that are there already go on as one frame.
+pub const COALESCE: usize = 64 << 10;
+
+/// A tunnel's two ways, copied until both end (tokio's copy_bidirectional, without its two
+/// buffers a tunnel): a read goes into the worker's own buffer and is written on at once, and
+/// only what the other side does not take now is kept, in a buffer of the tunnel's own until it
+/// is written. A quiet tunnel (most of a node's WebSockets) holds no buffer at all; one whose
+/// reader is slow holds at most `max` a way, and is not read meanwhile. Errors end both ways.
+pub async fn pipe<A, B>(a: &mut A, b: &mut B, max: usize) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let (mut ab, mut ba) = (Way::default(), Way::default());
+    std::future::poll_fn(|cx| {
+        let x = ab.poll(cx, &mut *a, &mut *b, max)?;
+        let y = ba.poll(cx, &mut *b, &mut *a, max)?;
+        if x.is_ready() && y.is_ready() {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// One way of a tunnel.
+#[derive(Default)]
+struct Way {
+    /// Read but not written yet, and how much of it is written.
+    left: Option<(Vec<u8>, usize)>,
+    /// Written since the last flush.
+    unflushed: bool,
+    /// The reader ended; the writer is shut once all is written.
+    eof: bool,
+    done: bool,
+}
+
+thread_local! {
+    /// The worker's read buffer, shared by its tunnels: a read never waits inside it.
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Way {
+    fn poll<R, W>(&mut self, cx: &mut std::task::Context<'_>, r: &mut R, w: &mut W, max: usize) -> std::task::Poll<std::io::Result<()>>
+    where
+        R: tokio::io::AsyncRead + Unpin + ?Sized,
+        W: tokio::io::AsyncWrite + Unpin + ?Sized,
+    {
+        use std::pin::Pin;
+        use std::task::Poll;
+        loop {
+            if self.done {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some((buf, at)) = &mut self.left {
+                while *at < buf.len() {
+                    match Pin::new(&mut *w).poll_write(cx, &buf[*at..]) {
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                        Poll::Ready(Ok(n)) => *at += n,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                self.left = None;
+                self.unflushed = true;
+            }
+            if self.eof {
+                if self.unflushed {
+                    std::task::ready!(Pin::new(&mut *w).poll_flush(cx))?;
+                    self.unflushed = false;
+                }
+                std::task::ready!(Pin::new(&mut *w).poll_shutdown(cx))?;
+                self.done = true;
+                continue;
+            }
+            let step = SCRATCH.with_borrow_mut(|s| {
+                if s.len() < max {
+                    s.resize(max, 0);
+                }
+                let mut rb = tokio::io::ReadBuf::new(&mut s[..max]);
+                match Pin::new(&mut *r).poll_read(cx, &mut rb) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let got = rb.filled().len();
+                        if got == 0 {
+                            self.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        // Written on now; what the writer does not take waits in a buffer of its own.
+                        let mut at = 0;
+                        while at < got {
+                            match Pin::new(&mut *w).poll_write(cx, &s[at..got]) {
+                                Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                                Poll::Ready(Ok(n)) => at += n,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => break,
+                            }
+                        }
+                        self.unflushed = true;
+                        if at < got {
+                            self.left = Some((s[at..got].to_vec(), 0));
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            });
+            match step {
+                Poll::Ready(Ok(())) => continue,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    // Nothing more to read now: what was written goes out before we wait.
+                    if self.unflushed {
+                        std::task::ready!(Pin::new(&mut *w).poll_flush(cx))?;
+                        self.unflushed = false;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderMap;
+    use std::collections::VecDeque;
+    use std::task::{Context, Poll};
+
+    /// A body that gives what it is told, in order: None in the script is a Pending.
+    struct Script(VecDeque<Option<http_body::Frame<Bytes>>>);
+
+    impl http_body::Body for Script {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+            match self.0.pop_front() {
+                Some(Some(f)) => Poll::Ready(Some(Ok(f))),
+                Some(None) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                None => Poll::Ready(None),
+            }
+        }
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    #[test]
+    fn frames_there_go_as_one_and_nothing_waits() {
+        let d = |s: &'static str| Some(http_body::Frame::data(Bytes::from_static(s.as_bytes())));
+        let mut t = HeaderMap::new();
+        t.insert("grpc-status", "0".parse().unwrap());
+        let script = vec![d("aaaa"), d("bb"), d("cc"), d("dddddddd"), None, d("e"), Some(http_body::Frame::trailers(t))];
+        let mut b = coalesce(Script(script.into()).boxed(), 6);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut got = Vec::new();
+        loop {
+            match std::pin::Pin::new(&mut b).poll_frame(&mut cx) {
+                Poll::Ready(Some(Ok(f))) => got.push(match f.into_data() {
+                    Ok(d) => String::from_utf8(d.to_vec()).unwrap(),
+                    Err(f) => format!("trailers {}", f.into_trailers().unwrap()["grpc-status"].to_str().unwrap()),
+                }),
+                Poll::Ready(None) => break,
+                Poll::Ready(Some(Err(e))) => panic!("{e}"),
+                Poll::Pending => got.push("pending".into()),
+            }
+        }
+        // What is there, until 6 bytes or more; a Pending is not waited out; trailers after.
+        assert_eq!(got, ["aaaabb", "ccdddddddd", "pending", "e", "trailers 0"]);
+        assert!(b.is_end_stream());
+    }
+
+    /// A writer that takes at most `n` bytes a call and says Pending every other call.
+    struct Slow<W> {
+        w: W,
+        n: usize,
+        flip: bool,
+    }
+
+    impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Slow<W> {
+        fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.flip = !self.flip;
+            if self.flip {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = self.n.min(b.len());
+            std::pin::Pin::new(&mut self.w).poll_write(cx, &b[..n])
+        }
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.w).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.w).poll_shutdown(cx)
+        }
+    }
+
+    impl<W: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Slow<W> {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.w).poll_read(cx, b)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_both_ways_in_order_to_the_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // client <-> (a | pipe | b) <-> server; the server's side takes 1000 bytes at a time.
+        let (client, mut a) = tokio::io::duplex(4096);
+        let (b, server) = tokio::io::duplex(4096);
+        let mut b = Slow { w: b, n: 1000, flip: false };
+        let p = tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10).await });
+        let up: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let down: Vec<u8> = (0..200_000u32).map(|i| (i * 13 % 241) as u8).collect();
+        let (u, d) = (up.clone(), down.clone());
+        let c = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(client);
+            let send = async move {
+                w.write_all(&u).await.unwrap();
+                w.shutdown().await.unwrap();
+            };
+            let recv = async move {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await.unwrap();
+                got
+            };
+            let (_, got) = tokio::join!(send, recv);
+            got
+        });
+        let (mut sr, mut sw) = tokio::io::split(server);
+        let s = tokio::spawn(async move {
+            let send = async move {
+                sw.write_all(&d).await.unwrap();
+                sw.shutdown().await.unwrap();
+            };
+            let recv = async move {
+                let mut got = Vec::new();
+                sr.read_to_end(&mut got).await.unwrap();
+                got
+            };
+            let (_, got) = tokio::join!(send, recv);
+            got
+        });
+        assert_eq!(s.await.unwrap(), up);
+        assert_eq!(c.await.unwrap(), down);
+        p.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_holds_a_bounded_tunnel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        // The server never reads: the pipe keeps at most its own `max`, the client is held back.
+        let (mut client, mut a) = tokio::io::duplex(8 << 10);
+        let (mut b, _server) = tokio::io::duplex(8 << 10);
+        tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10).await });
+        let sent = std::sync::Arc::new(AtomicUsize::new(0));
+        let n = sent.clone();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async move {
+            loop {
+                client.write_all(&[7u8; 1024]).await.unwrap();
+                n.fetch_add(1024, Ordering::Relaxed);
+            }
+        })
+        .await;
+        // Two pipes of 8 KB and the tunnel's 16 KB, no more.
+        let sent = sent.load(Ordering::Relaxed);
+        assert!(sent <= (8 + 16 + 8 + 1) << 10, "{sent} bytes went in");
     }
 }

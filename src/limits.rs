@@ -48,18 +48,29 @@ fn conn_zones() -> &'static RwLock<HashMap<String, Arc<ConnZone>>> {
     Z.get_or_init(Default::default)
 }
 
+// Zones are made once and never taken away: each worker keeps those it has used, so a request
+// finds its zone without the lock the workers share.
+thread_local! {
+    static REQ_SEEN: std::cell::RefCell<HashMap<String, Arc<ReqZone>>> = Default::default();
+    static CONN_SEEN: std::cell::RefCell<HashMap<String, Arc<ConnZone>>> = Default::default();
+}
+
 pub fn req_zone(name: &str) -> Arc<ReqZone> {
-    if let Some(z) = req_zones().read().get(name) {
-        return z.clone();
+    if let Some(z) = REQ_SEEN.with_borrow(|m| m.get(name).cloned()) {
+        return z;
     }
-    req_zones().write().entry(name.to_string()).or_insert_with(|| Arc::new(ReqZone { name: name.to_string(), shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(), counts: Counts::default() })).clone()
+    let z = req_zones().write().entry(name.to_string()).or_insert_with(|| Arc::new(ReqZone { name: name.to_string(), shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(), counts: Counts::default() })).clone();
+    REQ_SEEN.with_borrow_mut(|m| m.insert(name.to_string(), z.clone()));
+    z
 }
 
 pub fn conn_zone(name: &str) -> Arc<ConnZone> {
-    if let Some(z) = conn_zones().read().get(name) {
-        return z.clone();
+    if let Some(z) = CONN_SEEN.with_borrow(|m| m.get(name).cloned()) {
+        return z;
     }
-    conn_zones().write().entry(name.to_string()).or_insert_with(|| Arc::new(ConnZone { name: name.to_string(), shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(), counts: Counts::default() })).clone()
+    let z = conn_zones().write().entry(name.to_string()).or_insert_with(|| Arc::new(ConnZone { name: name.to_string(), shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(), counts: Counts::default() })).clone();
+    CONN_SEEN.with_borrow_mut(|m| m.insert(name.to_string(), z.clone()));
+    z
 }
 
 pub fn all_req_zones() -> Vec<Arc<ReqZone>> {

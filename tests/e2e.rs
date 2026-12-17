@@ -40,10 +40,10 @@ impl Body for Chan {
 fn free_port() -> u16 {
     static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     loop {
-        // Below the kernel's own range (49152 and up): a port the system hands out for a bind
+        // Below the kernel's own range (32768 and up on Linux): a port the system hands out for a bind
         // to port 0 (a proxy's internal port, a client's) never lands on one of ours.
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64 ^ (std::process::id() as u64) << 16;
-        let p = 20000 + ((seed.wrapping_mul(6364136223846793005) >> 33) % 20000) as u16;
+        let p = 20000 + ((seed.wrapping_mul(6364136223846793005) >> 33) % 12000) as u16;
         if StdListener::bind(("127.0.0.1", p)).is_err() || StdListener::bind(("::", p)).is_err() {
             continue;
         }
@@ -1987,4 +1987,1175 @@ site x.w.test {{
     // HTTP/3 has no client certificate: the site is not served there.
     let h3 = tokio::time::timeout(Duration::from_secs(5), tokio::spawn(h3_get(https, "a.test", "/x", &[]))).await;
     assert!(!matches!(h3, Ok(Ok(_))), "HTTP/3 served a site that needs a client certificate");
+}
+
+/// rate-limit and conn-limit hold for everything a route answers (files, respond, redirect, a
+/// proxy), after the site's own `return 444` (a client the WAF drops costs no place in a limit),
+/// and a place of conn-limit is held until the answer's body ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_on_everything_a_route_answers() {
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let dir = std::env::temp_dir().join(format!("argentum-limits-{}", free_port()));
+    let www = dir.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("index.html"), "decoy").unwrap();
+    let (cert, key) = certs(&dir);
+    let https = free_port();
+    let w = www.display();
+    let conf = format!(
+        r#"
+listen 127.0.0.1:{https}
+site a.test {{
+    tls {cert} {key}
+    if $http_x_drop {{ return 444 }}
+    route /f/ {{
+        rate-limit 1/s burst 2 nodelay zone f status 503
+        alias {w}/
+        files
+    }}
+    route /r {{
+        rate-limit 1/s burst 2 nodelay zone r
+        respond 200 ok
+    }}
+    route /go {{
+        rate-limit 1/s burst 2 nodelay zone go
+        redirect https://b.test/
+    }}
+    route /w {{
+        rate-limit 1/s nodelay zone w
+        respond 200 ok
+    }}
+    route /e/ {{
+        conn-limit 1 zone e status 503
+        proxy h2c://127.0.0.1:{h2c}
+    }}
+    route /fc/ {{
+        conn-limit 1 zone fc status 503
+        alias {w}/
+        files
+    }}
+}}
+"#
+    );
+    let cf = dir.join("argentum.conf");
+    std::fs::write(&cf, conf).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_argentum")).args(["run", "--config", cf.to_str().unwrap(), "--workers", "2"]).stderr(Stdio::inherit()).spawn().unwrap();
+    let _p = Proxy { child, https, http: 0, dir };
+    for _ in 0..200 {
+        if std::net::TcpStream::connect(("127.0.0.1", https)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut c = h2_client(https, "a.test").await;
+    // 1 r/s, a burst of 2 at once: three pass, the fourth is refused, whatever answers.
+    for (path, refused) in [("/f/index.html", 503), ("/r", 429), ("/go", 429)] {
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(c.send_request(get(&format!("https://a.test{path}"))).await.unwrap().status().as_u16());
+        }
+        let ok = if path == "/go" { 302 } else { 200 };
+        assert_eq!(got, [ok, ok, ok, refused], "{path}");
+    }
+    // The WAF first: the dropped requests take nothing of the limit (1 r/s, no burst).
+    for _ in 0..3 {
+        let mut d = h1_client(https, "a.test", b"").await;
+        assert!(d.send_request(Request::get("https://a.test/w").header("x-drop", "1").body(empty()).unwrap()).await.is_err());
+    }
+    assert_eq!(c.send_request(get("https://a.test/w")).await.unwrap().status(), 200);
+    assert_eq!(c.send_request(get("https://a.test/w")).await.unwrap().status(), 429);
+
+    // conn-limit 1: a stream in flight holds the place until its body ends, not its headers.
+    let (tx, rx) = mpsc::channel(4);
+    let req = Request::post("https://a.test/e/x").header("content-type", "application/grpc").body(Chan(rx).map_err(|e| match e {}).boxed()).unwrap();
+    let first = c.send_request(req).await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(c.send_request(get("https://a.test/e/y")).await.unwrap().status(), 503);
+    assert_eq!(c.send_request(get("https://a.test/fc/index.html")).await.unwrap().status(), 200);
+    tx.send(Frame::data(Bytes::from_static(b"bye"))).await.unwrap();
+    drop(tx);
+    assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "bye");
+    let mut ok = false;
+    for _ in 0..50 {
+        if c.send_request(get("https://a.test/e/z")).await.unwrap().status() == 200 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ok, "the place was not given back");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The edge: listeners, the PROXY protocol, TLS groups, HTTP/3, reloads, the stop.
+
+/// Starts the binary on a config of its own (and settings.conf, if any); waits for the TCP port
+/// given, or a little if none.
+fn run_conf(conf: &str, settings: &str, wait_tcp: Option<u16>) -> Proxy {
+    let dir = std::env::temp_dir().join(format!("argentum-e-{}", free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = certs(&dir);
+    let conf = conf.replace("CERT", &cert).replace("KEY", &key).replace("DIR", &dir.display().to_string());
+    std::fs::write(dir.join("argentum.conf"), conf).unwrap();
+    std::fs::write(dir.join("settings.conf"), settings.replace("DIR", &dir.display().to_string())).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_argentum"))
+        .args(["run", "--config", dir.join("argentum.conf").to_str().unwrap(), "--settings", dir.join("settings.conf").to_str().unwrap(), "--sockets", dir.join("socks").to_str().unwrap(), "--workers", "2"])
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    match wait_tcp {
+        Some(p) => {
+            for _ in 0..200 {
+                if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        None => std::thread::sleep(Duration::from_millis(500)),
+    }
+    Proxy { child, https: 0, http: 0, dir }
+}
+
+/// An HTTP/3 connection: its requests' sender (the driver runs on its own).
+async fn h3_conn(port: u16, name: &str) -> h3::client::SendRequest<h3_quinn::OpenStreams, Bytes> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"h3".to_vec()];
+    let qc = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(c)).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(qc));
+    // A client's windows as quic-go's grow to: 6 MB a stream, 15 MB the connection.
+    let mut t = quinn::TransportConfig::default();
+    t.stream_receive_window(quinn::VarInt::from_u32(6 << 20));
+    t.receive_window(quinn::VarInt::from_u32(15 << 20));
+    cc.transport_config(Arc::new(t));
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(format!("127.0.0.1:{port}").parse().unwrap(), name).unwrap().await.unwrap();
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+    tokio::spawn(async move {
+        let _ep = ep;
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    send
+}
+
+/// Uploads over HTTP/3 to the echo, side by side: how many came back whole in time.
+async fn h3_uploads(send: &h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, n: usize, size: usize, within: Duration) -> usize {
+    let mut tasks = Vec::new();
+    for _ in 0..n {
+        let mut send = send.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = Request::post("https://a.test/api/video/Tun").header("content-type", "application/grpc").body(()).unwrap();
+            let stream = send.send_request(req).await.unwrap();
+            let (mut tx, mut rx) = stream.split();
+            let up = tokio::spawn(async move {
+                let chunk = Bytes::from(vec![7u8; 64 << 10]);
+                let mut left = size;
+                while left > 0 {
+                    let k = left.min(chunk.len());
+                    if tx.send_data(chunk.slice(..k)).await.is_err() {
+                        return;
+                    }
+                    left -= k;
+                }
+                let _ = tx.finish().await;
+            });
+            let got = tokio::time::timeout(within, async {
+                rx.recv_response().await.ok()?;
+                let mut got = 0usize;
+                while let Some(d) = rx.recv_data().await.ok()? {
+                    use bytes::Buf;
+                    got += d.remaining();
+                }
+                Some(got)
+            })
+            .await;
+            up.abort();
+            matches!(got, Ok(Some(g)) if g == size)
+        }));
+    }
+    let mut ok = 0;
+    for t in tasks {
+        ok += t.await.unwrap() as usize;
+    }
+    ok
+}
+
+/// Uploads after downloads the client gave up on, on the same connection (xhttp over HTTP/3 when
+/// a tunnel closes): the aborted streams must give back what they held, and the uploads go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_uploads_after_aborted_downloads() {
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let (tcp, udp) = (free_port(), free_port());
+    let p = run_conf(&format!("listen {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n}}\n"), "", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let send = h3_conn(udp, "a.test").await;
+    assert_eq!(h3_uploads(&send, 8, 8 << 20, Duration::from_secs(20)).await, 8, "fresh");
+    // Downloads read as they come, then given up as quic-go gives up: the stream dropped,
+    // STOP_SENDING.
+    for round in 0..3 {
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let mut s = send.clone();
+            tasks.push(tokio::spawn(async move {
+                let req = Request::get("https://a.test/api/video/Tun").header("x-download", (1u64 << 34).to_string()).body(()).unwrap();
+                let mut stream = s.send_request(req).await.unwrap();
+                stream.finish().await.unwrap();
+                stream.recv_response().await.unwrap();
+                let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+                while tokio::time::Instant::now() < until {
+                    if stream.recv_data().await.unwrap().is_none() {
+                        break;
+                    }
+                }
+                // Dropped: STOP_SENDING. (h3-quinn's stop_sending panics while h3 has a read of
+                // it in flight, which h3 leaves when a whole frame was buffered.)
+                drop(stream);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ok = h3_uploads(&send, 8, 8 << 20, Duration::from_secs(20)).await;
+        assert_eq!(ok, 8, "round {round}: uploads after aborted downloads");
+    }
+    drop(p);
+}
+
+/// Xray's xhttp download as it is when the tunnel is idle: the answer's headers, then nothing.
+/// Counts the streams that ended (the proxy reset them).
+async fn h2c_quiet(ended: Arc<AtomicUsize>) -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", free_port())).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let ended = ended.clone();
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Frame<Bytes>>(1);
+                        tokio::spawn(async move {
+                            tx.closed().await;
+                            ended.fetch_add(1, Ordering::SeqCst);
+                        });
+                        Ok::<_, Infallible>(Response::new(Chan(rx)))
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    port
+}
+
+/// A download the client stops while its upstream is quiet, or whose connection the client
+/// closes: the upstream's stream is reset at once, not held till the QUIC connection ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_stopped_requests_end_upstream() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let up = h2c_quiet(ended.clone()).await;
+    let (tcp, udp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    proxy h2c://127.0.0.1:{up}\n}}\n"), "", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let send = h3_conn(udp, "a.test").await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let mut s = send.clone();
+        let mut stream = s.send_request(Request::get("https://a.test/down").body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+    for s in held.iter_mut() {
+        s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+    }
+    let mut n = 0;
+    for _ in 0..40 {
+        n = ended.load(Ordering::SeqCst);
+        if n == 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(n, 8, "the upstream streams of stopped requests");
+    // A connection that ends: its requests' upstream streams end with it.
+    let send2 = h3_conn(udp, "a.test").await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut s = send2.clone();
+        let mut stream = s.send_request(Request::get("https://a.test/down").body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        stream.recv_response().await.unwrap();
+        held.push(stream);
+    }
+    drop(held);
+    drop(send2);
+    drop(send);
+    for _ in 0..100 {
+        n = ended.load(Ordering::SeqCst);
+        if n == 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(n, 12, "the upstream streams of a closed connection");
+    drop(p);
+}
+
+/// What a raw connection gets for these bytes: everything until the server closes, or what came
+/// in a second.
+async fn raw(port: u16, send: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = s.write_all(send).await;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut out)).await;
+    out
+}
+
+/// A ClientHello as rustls writes it, for the name.
+fn client_hello(name: &str) -> Vec<u8> {
+    let c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    let mut conn = rustls::ClientConnection::new(Arc::new(c), rustls_pki_types::ServerName::try_from(name.to_string()).unwrap()).unwrap();
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello).unwrap();
+    hello
+}
+
+/// A GET over TLS (HTTP/1.1) after these bytes: the body.
+async fn tls_text(port: u16, name: &str, prefix: &[u8], path: &str) -> String {
+    let mut c = h1_client(port, name, prefix).await;
+    let r = c.send_request(Request::get(path).header("host", name).body(empty()).unwrap()).await.unwrap();
+    String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned()
+}
+
+/// `listen ... proxy-protocol`: a connection without the header gets nothing, not even an alert,
+/// on TLS ports and plain ones; LOCAL and UNKNOWN are headers that name nobody (the peer's
+/// address stands); `optional` is upstream's way. On a plain port the site's own answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_protocol_is_a_must_where_a_port_says_so() {
+    let (tls, pp, ppo, plain) = (free_port(), free_port(), free_port(), free_port());
+    let p = run_conf(
+        &format!(
+            "http off\nlisten {tls}\nlisten 127.0.0.1:{pp} proxy-protocol\nlisten 127.0.0.1:{ppo} proxy-protocol optional\nlisten 127.0.0.1:{plain} http proxy-protocol\ntls CERT KEY\nsite a.test {{\n    http {plain}\n    route = /ip {{ respond 200 \"ip=$remote_addr\" }}\n}}\n"
+        ),
+        "",
+        Some(tls),
+    );
+    let client: SocketAddr = "203.0.113.5:51234".parse().unwrap();
+    let server: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    // Without the header: nothing back, whatever the client says first.
+    assert_eq!(raw(pp, &client_hello("a.test")).await, b"", "TLS without PROXY");
+    assert_eq!(raw(pp, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await, b"");
+    assert_eq!(raw(plain, b"GET /ip HTTP/1.1\r\nHost: a.test\r\n\r\n").await, b"", "plain without PROXY");
+    // With it: the client it names.
+    for v in [1u8, 2] {
+        assert_eq!(tls_text(pp, "a.test", &proxy_header(v, client, server), "/ip").await, "ip=203.0.113.5", "v{v}");
+    }
+    let mut req = proxy_header(1, client, server);
+    req.extend_from_slice(b"GET /ip HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n");
+    let got = String::from_utf8_lossy(&raw(plain, &req).await).into_owned();
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("ip=203.0.113.5"), "the site's own answer on the plain port: {got}");
+    // LOCAL (v2) and UNKNOWN (v1): the peer's own address.
+    let mut local = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+    assert_eq!(tls_text(pp, "a.test", &local, "/ip").await, "ip=127.0.0.1");
+    assert_eq!(tls_text(pp, "a.test", b"PROXY UNKNOWN\r\n", "/ip").await, "ip=127.0.0.1");
+    // optional: with the header or without.
+    assert_eq!(tls_text(ppo, "a.test", b"", "/ip").await, "ip=127.0.0.1");
+    assert_eq!(tls_text(ppo, "a.test", &proxy_header(2, client, server), "/ip").await, "ip=203.0.113.5");
+    // A port without the mark takes none: the header would be the start of the handshake.
+    assert_eq!(tls_text(tls, "a.test", b"", "/ip").await, "ip=127.0.0.1");
+    drop(p);
+}
+
+/// `listen 8443 quic-only`: HTTP/3 on UDP, no TCP socket on the port; `quic` has both. A config
+/// whose sites are on quic-only ports alone opens no TCP port but a loopback one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_only_opens_udp_alone() {
+    let (tls, both, only) = (free_port(), free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tls}\nlisten {both} quic\nlisten {only} quic-only\ntls CERT KEY\nsite a.test {{\n    respond 200 \"h3 here\"\n}}\n"), "", Some(tls));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", both)).is_ok(), "quic: TCP too");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", only)).is_err(), "quic-only: no TCP");
+    assert!(std::net::TcpListener::bind(("0.0.0.0", only)).is_ok(), "quic-only: the TCP port is free");
+    assert_eq!(h3_get(only, "a.test", "/", &[]).await.2, "h3 here");
+    assert_eq!(h3_get(both, "a.test", "/", &[]).await.2, "h3 here");
+    drop(p);
+    let only = free_port();
+    let p = run_conf(&format!("http off\nlisten {only} quic-only\ntls CERT KEY\nsite a.test {{\n    respond 200 \"h3 alone\"\n}}\n"), "", None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", only)).is_err());
+    assert_eq!(h3_get(only, "a.test", "/", &[]).await.2, "h3 alone");
+    drop(p);
+}
+
+/// A certificate of its own for a name, in the directory: its DER.
+fn cert_for(dir: &std::path::Path, name: &str) -> Vec<u8> {
+    let ck = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+    std::fs::write(dir.join(format!("{name}.crt")), ck.cert.pem()).unwrap();
+    std::fs::write(dir.join(format!("{name}.key")), ck.key_pair.serialize_pem()).unwrap();
+    ck.cert.der().to_vec()
+}
+
+/// The certificate a TLS handshake with this name (or none) gets.
+async fn served_cert(port: u16, name: Option<&str>) -> Option<Vec<u8>> {
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.enable_sni = name.is_some();
+    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let sn = rustls_pki_types::ServerName::try_from(name.unwrap_or("nameless.test").to_string()).unwrap();
+    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(sn, s).await.ok()?;
+    t.get_ref().1.peer_certificates().map(|c| c[0].to_vec())
+}
+
+/// Sites with a certificate each on one port; a name no site has, or none, gets the first
+/// site's (tls_unknown_name first_site); a site on a loopback plain port alone (hysteria2's
+/// masquerade) is there and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn sites_certificates_and_a_plain_loopback_site() {
+    let dir = std::env::temp_dir().join(format!("argentum-certs-{}", free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (cert_for(&dir, "a.test"), cert_for(&dir, "b.test"));
+    let (tls, masq) = (free_port(), free_port());
+    let d = dir.display();
+    let p = run_conf(
+        &format!(
+            "http off\nlisten {tls}\nsite a.test {{\n    tls {d}/a.test.crt {d}/a.test.key\n    respond 200 \"site a\"\n}}\nsite b.test {{\n    tls {d}/b.test.crt {d}/b.test.key\n    respond 200 \"site b\"\n}}\nsite _ {{\n    listen 127.0.0.1:{masq} http\n    respond 200 \"masquerade\"\n}}\n"
+        ),
+        "tls_unknown_name first_site\n",
+        Some(tls),
+    );
+    assert_eq!(served_cert(tls, Some("a.test")).await.as_deref(), Some(&a[..]));
+    assert_eq!(served_cert(tls, Some("b.test")).await.as_deref(), Some(&b[..]));
+    assert_eq!(served_cert(tls, Some("other.test")).await.as_deref(), Some(&a[..]), "an unknown name: the first site's");
+    assert_eq!(served_cert(tls, None).await.as_deref(), Some(&a[..]), "no name: the first site's");
+    assert_eq!(tls_text(tls, "b.test", b"", "/").await, "site b");
+    // The masquerade on its loopback port, plain HTTP; not a TLS site.
+    let got = String::from_utf8_lossy(&raw(masq, b"GET / HTTP/1.1\r\nHost: anything\r\nConnection: close\r\n\r\n").await).into_owned();
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("masquerade"), "{got}");
+    assert_ne!(tls_text(tls, "other.test", b"", "/").await, "masquerade");
+    // Loopback alone: not on the machine's other addresses.
+    let other = std::net::UdpSocket::bind("0.0.0.0:0").ok().and_then(|u| u.connect("192.0.2.1:9").ok().and_then(|_| u.local_addr().ok())).map(|a| a.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    if let Some(ip) = other {
+        assert!(std::net::TcpStream::connect((ip, masq)).is_err(), "{ip}:{masq}");
+    }
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key exchange group the client can do, that counts the keys it made: a HelloRetryRequest for
+/// it makes one.
+#[derive(Debug)]
+struct Spy(&'static dyn rustls::crypto::SupportedKxGroup, Arc<AtomicUsize>);
+
+impl rustls::crypto::SupportedKxGroup for Spy {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.start()
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        self.0.name()
+    }
+}
+
+/// A client's provider of these groups, in its order (a key share of the first alone, as
+/// `openssl s_client -groups X25519:P-256:P-384`), each counted.
+fn spied(groups: &[&'static dyn rustls::crypto::SupportedKxGroup]) -> (Arc<rustls::crypto::CryptoProvider>, Vec<Arc<AtomicUsize>>) {
+    let n: Vec<Arc<AtomicUsize>> = groups.iter().map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let kx = groups.iter().zip(&n).map(|(g, c)| &*Box::leak(Box::new(Spy(*g, c.clone()))) as &'static dyn rustls::crypto::SupportedKxGroup).collect();
+    (Arc::new(rustls::crypto::CryptoProvider { kx_groups: kx, ..rustls::crypto::aws_lc_rs::default_provider() }), n)
+}
+
+/// tls_groups: a group the client sent a share of is taken (no HelloRetryRequest for P-384, which
+/// rustls itself ranks first); among those, the server's order; on TCP and over HTTP/3.
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_groups_take_a_share_first() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    let (tls, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tls}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"groups\"\n}}\n");
+    let p = run_conf(&conf, "", Some(tls));
+    let tcp = |provider: Arc<rustls::crypto::CryptoProvider>| async move {
+        let c = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+        let s = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
+        let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), s).await.unwrap();
+        let c = t.get_ref().1;
+        (c.negotiated_key_exchange_group().map(|g| g.name()), c.handshake_kind())
+    };
+    // X25519:P-256:P-384, a share of X25519: X25519 at once.
+    let (prov, n) = spied(&[X25519, SECP256R1, SECP384R1]);
+    assert_eq!(tcp(prov.clone()).await, (Some(rustls::NamedGroup::X25519), Some(rustls::HandshakeKind::Full)));
+    assert_eq!(n.iter().map(|c| c.load(Ordering::SeqCst)).collect::<Vec<_>>(), vec![1, 0, 0], "no key for P-256 or P-384");
+    // P-384 first with a share: P-384 (the client's share counts before the server's order).
+    let (prov384, _) = spied(&[SECP384R1, X25519]);
+    assert_eq!(tcp(prov384).await.0, Some(rustls::NamedGroup::secp384r1));
+    // The hybrid, as browsers send it: taken.
+    let (pq, _) = spied(&[X25519MLKEM768, X25519]);
+    assert_eq!(tcp(pq.clone()).await, (Some(rustls::NamedGroup::X25519MLKEM768), Some(rustls::HandshakeKind::Full)));
+    // HTTP/3: the same choice (no key for P-384 made after the hello).
+    let (qprov, qn) = spied(&[X25519, SECP256R1, SECP384R1]);
+    let mut c = rustls::ClientConfig::builder_with_provider(qprov).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"h3".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(c)).unwrap())));
+    let conn = ep.connect(format!("127.0.0.1:{udp}").parse().unwrap(), "a.test").unwrap().await.unwrap();
+    assert_eq!(qn.iter().map(|c| c.load(Ordering::SeqCst)).collect::<Vec<_>>(), vec![1, 0, 0], "HTTP/3: X25519 at once");
+    drop(conn);
+    drop(p);
+    // The server's order among shares: x25519 before the hybrid.
+    let tls2 = free_port();
+    let p = run_conf(&format!("http off\nlisten {tls2}\ntls CERT KEY\nsite a.test {{\n    respond 200\n}}\n"), "tls_groups x25519 x25519mlkem768 secp256r1\n", Some(tls2));
+    let c = rustls::ClientConfig::builder_with_provider(pq).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), TcpStream::connect(("127.0.0.1", tls2)).await.unwrap()).await.unwrap();
+    assert_eq!(t.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519));
+    assert_eq!(t.get_ref().1.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    // A group the settings leave out is not used: P-384 alone gets no handshake.
+    let (only384, _) = spied(&[SECP384R1]);
+    let c = rustls::ClientConfig::builder_with_provider(only384).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    assert!(tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), TcpStream::connect(("127.0.0.1", tls2)).await.unwrap()).await.is_err());
+    drop(p);
+}
+
+/// GET over a Unix socket: the body.
+async fn unix_get(path: &std::path::Path, uri: &str) -> String {
+    let s = tokio::net::UnixStream::connect(path).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(s)).await.unwrap();
+    tokio::spawn(conn);
+    let r = send.send_request(Request::get(uri).header("host", "nginx").body(empty()).unwrap()).await.unwrap();
+    String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned()
+}
+
+/// A WebSocket through the proxy to the fake site: its tunnel.
+async fn ws_tunnel(port: u16) -> TokioIo<hyper::upgrade::Upgraded> {
+    let mut c = h1_client(port, "a.test", b"").await;
+    let req = Request::get("/assets/v3/connect").header("host", "a.test").header("connection", "Upgrade").header("upgrade", "websocket").body(empty()).unwrap();
+    let r = c.send_request(req).await.unwrap();
+    assert_eq!(r.status(), 101);
+    TokioIo::new(hyper::upgrade::on(r).await.unwrap())
+}
+
+async fn echoes<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: &mut T, what: &[u8]) -> bool {
+    if io.write_all(what).await.is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; what.len()];
+    matches!(tokio::time::timeout(Duration::from_secs(3), io.read_exact(&mut buf)).await, Ok(Ok(_))) && buf == what
+}
+
+/// status_listen: nginx's stub_status on a Unix socket anyone may open, one left from before taken
+/// away; the connections it counts live as long as they do (a WebSocket's tunnel too).
+#[tokio::test(flavor = "multi_thread")]
+async fn stub_status_on_a_socket() {
+    let site = fake_site().await;
+    let tls = free_port();
+    let dir = std::env::temp_dir().join(format!("argentum-stub-{}", free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("nginx.sock");
+    std::fs::write(&sock, "left from before").unwrap();
+    let p = run_conf(
+        &format!("http off\nlisten {tls}\ntls CERT KEY\nsite a.test {{\n    route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n    respond 200 \"hi\"\n}}\n"),
+        &format!("status_listen unix:{}\n", sock.display()),
+        Some(tls),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o666);
+    let re = regex::Regex::new(r"^Active connections: (\d+) \nserver accepts handled requests\n (\d+) (\d+) (\d+) \nReading: 0 Writing: (\d+) Waiting: (\d+) \n$").unwrap();
+    let nums = |t: &str| -> Vec<u64> { re.captures(t).unwrap_or_else(|| panic!("{t:?}")).iter().skip(1).map(|m| m.unwrap().as_str().parse().unwrap()).collect() };
+    let first = nums(&unix_get(&sock, "/").await);
+    assert_eq!(first[0], 0, "{first:?}");
+    assert_eq!(tls_text(tls, "a.test", b"", "/").await, "hi");
+    let mut tunnel = ws_tunnel(tls).await;
+    assert!(echoes(&mut tunnel, b"ping").await);
+    let now = nums(&unix_get(&sock, "/any/path").await);
+    assert_eq!(now[0], 1, "the tunnel is a connection: {now:?}");
+    assert!(now[1] >= 2 && now[2] == now[1] && now[3] >= 2, "{now:?}");
+    drop(tunnel);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(nums(&unix_get(&sock, "/").await)[0], 0);
+    drop(p);
+}
+
+fn signal(pid: u32, sig: &str) {
+    Command::new("kill").args([sig, &pid.to_string()]).status().unwrap();
+}
+
+/// Waits for the process to end: how long it took, or None if it still runs after `within`.
+fn ended(p: &mut Proxy, within: Duration) -> Option<Duration> {
+    let t = std::time::Instant::now();
+    while t.elapsed() < within {
+        if p.child.try_wait().unwrap().is_some() {
+            return Some(t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// stop_grace: on SIGTERM the ports close at once, the tunnels open go on till they end or the
+/// grace does; without it (0, the default) the process ends at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_lets_tunnels_end() {
+    let site = fake_site().await;
+    let conf = |tls: u16| format!("http off\nlisten {tls}\ntls CERT KEY\nsite a.test {{\n    route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n    respond 200 \"hi\"\n}}\n");
+    // The default: at once, the tunnel with it.
+    let tls = free_port();
+    let mut p = run_conf(&conf(tls), "", Some(tls));
+    let mut tunnel = ws_tunnel(tls).await;
+    assert!(echoes(&mut tunnel, b"one").await);
+    signal(p.child.id(), "-TERM");
+    assert!(ended(&mut p, Duration::from_secs(2)).is_some(), "stop_grace 0: at once");
+    drop(p);
+    // With a grace: the port closes, the tunnel goes on, the process ends when it does.
+    let tls = free_port();
+    let mut p = run_conf(&conf(tls), "stop_grace 20s\n", Some(tls));
+    let mut tunnel = ws_tunnel(tls).await;
+    let mut idle = h1_client(tls, "a.test", b"").await;
+    assert_eq!(idle.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.unwrap().status(), 200);
+    signal(p.child.id(), "-TERM");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", tls)).is_err(), "no new connections");
+    assert!(p.child.try_wait().unwrap().is_none(), "still running for the tunnel");
+    assert!(echoes(&mut tunnel, b"two").await, "the tunnel goes on");
+    // The idle keep-alive connection was told to close.
+    assert!(idle.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.is_err());
+    drop(tunnel);
+    let took = ended(&mut p, Duration::from_secs(5)).expect("ends once the tunnel does");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop(p);
+    // The grace runs out: ended though the tunnel is open.
+    let tls = free_port();
+    let mut p = run_conf(&conf(tls), "stop_grace 1s\n", Some(tls));
+    let mut tunnel = ws_tunnel(tls).await;
+    assert!(echoes(&mut tunnel, b"three").await);
+    signal(p.child.id(), "-TERM");
+    let took = ended(&mut p, Duration::from_secs(4)).expect("ends at the grace's end");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    drop(p);
+}
+
+/// What the process holds: open files, threads, memory (kB).
+fn held(pid: u32) -> (usize, usize, u64) {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).map(|d| d.count()).unwrap_or(0);
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let field = |k: &str| status.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    (fds, field("Threads:") as usize, field("VmRSS:"))
+}
+
+/// A health check's backend: counts the checks.
+async fn counted_backend(hits: Arc<AtomicUsize>) -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", free_port())).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    if req.uri().path() == "/hc" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok")))) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    port
+}
+
+/// A reload leaves a WebSocket's tunnel, an h2 stream and an h3 stream alone; fifty of them leave
+/// no sockets, threads, tasks (health checks of old configs) or memory behind; a config with a
+/// mistake leaves the old one serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn reloads_leave_streams_alone_and_nothing_behind() {
+    let site = fake_site().await;
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let back = counted_backend(hits.clone()).await;
+    let (tls, udp) = (free_port(), free_port());
+    let conf = |n: usize| {
+        format!(
+            "http off\nlisten {tls}\nlisten {udp} quic\ntls CERT KEY\ngroup checked {{\n    server 127.0.0.1:{back}\n    server 127.0.0.1:{site}\n    check /hc every 200ms\n}}\nsite a.test {{\n    route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n    route /checked/ {{ proxy checked }}\n    route = /gen {{ respond 200 \"gen {n}\" }}\n}}\n"
+        )
+    };
+    let mut p = run_conf(&conf(0), "", Some(tls));
+    let cf = p.dir.join("argentum.conf");
+    let pid = p.child.id();
+    let rewrite = |n: usize| std::fs::write(&cf, conf(n).replace("CERT", &p.dir.join("fullchain.pem").display().to_string()).replace("KEY", &p.dir.join("privkey.pem").display().to_string())).unwrap();
+    rewrite(0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The streams: a tunnel, a gRPC stream over h2, one over h3.
+    let mut tunnel = ws_tunnel(tls).await;
+    let mut c = h2_client(tls, "a.test").await;
+    let (gtx, grx) = mpsc::channel(4);
+    let mut req = Request::post("https://a.test/api/video/Tun").body(Chan(grx).map_err(|e| match e {}).boxed()).unwrap();
+    req.headers_mut().insert("content-type", "application/grpc".parse().unwrap());
+    let send = c.send_request(req);
+    gtx.send(Frame::data(Bytes::from_static(b"g1"))).await.unwrap();
+    let mut gbody = send.await.unwrap().into_body();
+    assert_eq!(gbody.frame().await.unwrap().unwrap().into_data().unwrap(), "g1");
+    let h3 = h3_conn(udp, "a.test").await;
+    let mut hs = h3.clone().send_request(Request::post("https://a.test/api/video/Tun").header("content-type", "application/grpc").body(()).unwrap()).await.unwrap();
+    hs.send_data(Bytes::from_static(b"q1")).await.unwrap();
+    hs.recv_response().await.unwrap();
+    let mut first = Vec::new();
+    while first.len() < 2 {
+        use bytes::Buf;
+        let mut d = hs.recv_data().await.unwrap().unwrap();
+        first.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    assert_eq!(first, b"q1");
+    // Fifty reloads, each a config of its own; what the process holds is taken after the first
+    // few (the first reload has two configs at once, and the allocator keeps what it got).
+    let mut before = held(pid);
+    for n in 1..=55 {
+        rewrite(n.min(50));
+        signal(pid, "-HUP");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if n == 5 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            before = held(pid);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(tls_text(tls, "a.test", b"", "/gen").await, "gen 50", "the last config serves");
+    // The streams opened before go on.
+    assert!(echoes(&mut tunnel, b"after reloads").await, "the tunnel");
+    gtx.send(Frame::data(Bytes::from_static(b"g2"))).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), gbody.frame()).await.unwrap().unwrap().unwrap().into_data().unwrap(), "g2", "the h2 stream");
+    hs.send_data(Bytes::from_static(b"q2")).await.unwrap();
+    let mut second = Vec::new();
+    while second.len() < 2 {
+        use bytes::Buf;
+        let mut d = tokio::time::timeout(Duration::from_secs(3), hs.recv_data()).await.unwrap().unwrap().unwrap();
+        second.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    assert_eq!(second, b"q2", "the h3 stream");
+    // Nothing left behind: the checks of one config alone (5 a second), sockets and threads as
+    // before, memory within a few MB over fifty reloads.
+    let h0 = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let rate = hits.load(Ordering::SeqCst) - h0;
+    assert!(rate <= 14, "health checks in 2s after 50 reloads: {rate} (old configs' still run)");
+    let after = held(pid);
+    assert!(after.0 <= before.0 + 2, "open files {before:?} -> {after:?}");
+    assert_eq!(after.1, before.1, "threads {before:?} -> {after:?}");
+    assert!(after.2 < before.2 + 4 * 1024, "memory {before:?} -> {after:?}");
+    // A config with a mistake: refused, the old one goes on.
+    std::fs::write(&cf, "site a.test {\n    nonsense here\n}\n").unwrap();
+    signal(pid, "-HUP");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(tls_text(tls, "a.test", b"", "/gen").await, "gen 50", "the old config stays");
+    assert!(echoes(&mut tunnel, b"still").await);
+    assert!(p.child.try_wait().unwrap().is_none());
+    drop(gtx);
+    let _ = &mut p;
+}
+
+/// A QUIC packet protection that counts the keys it made: the suite a QUIC handshake took.
+struct SpyQuic(&'static dyn rustls::quic::Algorithm, Arc<AtomicUsize>);
+
+impl rustls::quic::Algorithm for SpyQuic {
+    fn packet_key(&self, key: rustls::crypto::cipher::AeadKey, iv: rustls::crypto::cipher::Iv) -> Box<dyn rustls::quic::PacketKey> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.packet_key(key, iv)
+    }
+    fn header_protection_key(&self, key: rustls::crypto::cipher::AeadKey) -> Box<dyn rustls::quic::HeaderProtectionKey> {
+        self.0.header_protection_key(key)
+    }
+    fn aead_key_len(&self) -> usize {
+        self.0.aead_key_len()
+    }
+}
+
+/// A client's provider with these TLS 1.3 suites in this order, each counting its QUIC keys.
+fn suites(order: &[rustls::SupportedCipherSuite]) -> (Arc<rustls::crypto::CryptoProvider>, Vec<Arc<AtomicUsize>>) {
+    let mut n = Vec::new();
+    let mut cs = Vec::new();
+    for s in order {
+        let rustls::SupportedCipherSuite::Tls13(t) = *s else { panic!("TLS 1.3 suites") };
+        let c = Arc::new(AtomicUsize::new(0));
+        let quic: &'static dyn rustls::quic::Algorithm = Box::leak(Box::new(SpyQuic(t.quic.expect("QUIC"), c.clone())));
+        let common = rustls::CipherSuiteCommon { suite: t.common.suite, hash_provider: t.common.hash_provider, confidentiality_limit: t.common.confidentiality_limit };
+        cs.push(rustls::SupportedCipherSuite::Tls13(Box::leak(Box::new(rustls::Tls13CipherSuite { common, hkdf_provider: t.hkdf_provider, aead_alg: t.aead_alg, quic: Some(quic) }))));
+        n.push(c);
+    }
+    (Arc::new(rustls::crypto::CryptoProvider { cipher_suites: cs, ..rustls::crypto::aws_lc_rs::default_provider() }), n)
+}
+
+/// The TLS 1.3 cipher suite a handshake on this port takes, the client's in this order.
+async fn suite_tcp(port: u16, order: &[rustls::SupportedCipherSuite]) -> rustls::CipherSuite {
+    let c = rustls::ClientConfig::builder_with_provider(suites(order).0).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), TcpStream::connect(("127.0.0.1", port)).await.unwrap()).await.unwrap();
+    t.get_ref().1.negotiated_cipher_suite().unwrap().suite()
+}
+
+/// The same over QUIC: the suites whose keys the handshake made (beyond AES-128-GCM's, QUIC's
+/// initial keys).
+async fn suite_quic(port: u16, order: &[rustls::SupportedCipherSuite]) -> Vec<rustls::CipherSuite> {
+    let (provider, n) = suites(order);
+    let mut c = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"h3".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(c)).unwrap())));
+    let conn = ep.connect(format!("127.0.0.1:{port}").parse().unwrap(), "a.test").unwrap().await.unwrap();
+    drop(conn);
+    order.iter().zip(&n).filter(|(s, c)| c.load(Ordering::SeqCst) > 0 && s.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256).map(|(s, _)| s.suite()).collect()
+}
+
+/// The TLS 1.3 cipher suite as Go (Caddy) takes it, on TCP and HTTP/3 (quic-go's is crypto/tls's):
+/// AES-128-GCM where the client puts AES-GCM first (OpenSSL's AES-256-GCM first included),
+/// ChaCha20 where it does not; with `look nginx`, the client's order, as OpenSSL's.
+#[tokio::test(flavor = "multi_thread")]
+async fn cipher_suites_as_go_takes_them() {
+    use rustls::crypto::aws_lc_rs::cipher_suite::{TLS13_AES_128_GCM_SHA256 as A128, TLS13_AES_256_GCM_SHA384 as A256, TLS13_CHACHA20_POLY1305_SHA256 as CHACHA};
+    use rustls::CipherSuite as C;
+    let (tls, udp) = (free_port(), free_port());
+    let conf = |tls: u16, udp: u16| format!("http off\nlisten {tls}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n");
+    let p = run_conf(&conf(tls, udp), "", Some(tls));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let openssl = [A256, CHACHA, A128];
+    assert_eq!(suite_tcp(tls, &openssl).await, C::TLS13_AES_128_GCM_SHA256, "OpenSSL's order");
+    assert_eq!(suite_tcp(tls, &[CHACHA, A256, A128]).await, C::TLS13_CHACHA20_POLY1305_SHA256);
+    assert_eq!(suite_tcp(tls, &[A256, CHACHA]).await, C::TLS13_AES_256_GCM_SHA384, "the client's AES-GCM alone");
+    assert_eq!(suite_quic(udp, &openssl).await, Vec::<C>::new(), "HTTP/3: AES-128-GCM");
+    assert_eq!(suite_quic(udp, &[CHACHA, A256, A128]).await, vec![C::TLS13_CHACHA20_POLY1305_SHA256], "HTTP/3: ChaCha20");
+    drop(p);
+    let (tls, udp) = (free_port(), free_port());
+    let p = run_conf(&conf(tls, udp), "look nginx\n", Some(tls));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(suite_tcp(tls, &openssl).await, C::TLS13_AES_256_GCM_SHA384, "nginx: the client's order");
+    assert_eq!(suite_quic(udp, &openssl).await, vec![C::TLS13_AES_256_GCM_SHA384], "nginx over HTTP/3");
+    drop(p);
+}
+
+/// A QUIC connection of HTTP/3's, with nothing of HTTP/3 on it yet; pings this often, if any.
+async fn quic_conn(port: u16, ping: Option<Duration>) -> (quinn::Endpoint, quinn::Connection) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"h3".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(c)).unwrap()));
+    let mut t = quinn::TransportConfig::default();
+    t.keep_alive_interval(ping);
+    cc.transport_config(Arc::new(t));
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(format!("127.0.0.1:{port}").parse().unwrap(), "a.test").unwrap().await.unwrap();
+    (ep, conn)
+}
+
+/// Request streams that end before their headers: a client that opens them on and on is told to
+/// go (each costs a little in h3 till the connection ends), and with nothing open the connection
+/// closes; a few do not harm it.
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_streams_without_headers_close_the_connection() {
+    let (tcp, udp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n"), "", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let empty = |c: quinn::Connection, n: usize| async move {
+        for _ in 0..n {
+            let Ok(Ok((mut s, r))) = tokio::time::timeout(Duration::from_secs(5), c.open_bi()).await else { return };
+            let _ = s.finish();
+            drop(r);
+        }
+    };
+    let (_ep, c) = quic_conn(udp, None).await;
+    empty(c.clone(), 50).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(c.close_reason().is_none(), "a few: {:?}", c.close_reason());
+    let (_ep2, c2) = quic_conn(udp, None).await;
+    empty(c2.clone(), 1500).await;
+    tokio::time::timeout(Duration::from_secs(5), c2.closed()).await.expect("closed");
+    drop(p);
+}
+
+/// Request streams whose headers have not come (one byte of a HEADERS frame, half of one) are no
+/// open requests: the connection, kept up by QUIC's pings, is closed after idle_timeout, and a
+/// stop does not wait for them; their headers have header_read_timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_streams_without_headers_keep_nothing_up() {
+    let (tcp, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n");
+    let p = run_conf(&conf, "idle_timeout 2s\nheader_read_timeout 1s\n", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ping = Some(Duration::from_millis(400));
+    let (_e1, a) = quic_conn(udp, ping).await;
+    let (mut sa, _ra) = a.open_bi().await.unwrap();
+    sa.write_all(&[0x01]).await.unwrap();
+    let (_e2, b) = quic_conn(udp, ping).await;
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        let (mut s, r) = b.open_bi().await.unwrap();
+        s.write_all(&[0x01, 0x40]).await.unwrap();
+        held.push((s, r));
+    }
+    for (what, c) in [("one byte", &a), ("200 half HEADERS", &b)] {
+        tokio::time::timeout(Duration::from_secs(6), c.closed()).await.unwrap_or_else(|_| panic!("{what}: the connection stays"));
+    }
+    drop(p);
+    // The stop.
+    let (tcp, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n");
+    let mut p = run_conf(&conf, "stop_grace 6s\nheader_read_timeout 1s\n", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_e3, c) = quic_conn(udp, ping).await;
+    let (mut s, _r) = c.open_bi().await.unwrap();
+    s.write_all(&[0x01, 0x40]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    signal(p.child.id(), "-TERM");
+    let took = ended(&mut p, Duration::from_secs(8)).expect("ended");
+    // Its headers' time at most, not the grace.
+    assert!(took < Duration::from_millis(2500), "a stream without headers held the stop {took:?}");
+    drop(p);
+}
+
+/// Requests a client cancels at once (their headers sent, the stream reset), on and on, on a
+/// connection that carries a tunnel: the tunnel lives on (the connection may be told to go).
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_cancelled_requests_leave_tunnels_alone() {
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let (tcp, udp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n    respond 200 \"ok\"\n}}\n"), "", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let send = h3_conn(udp, "a.test").await;
+    let mut hs = send.clone().send_request(Request::post("https://a.test/api/video/Tun").header("content-type", "application/grpc").body(()).unwrap()).await.unwrap();
+    hs.send_data(Bytes::from_static(b"q1")).await.unwrap();
+    hs.recv_response().await.unwrap();
+    assert_eq!(h3_read2(&mut hs).await, b"q1");
+    let mut cancelled = 0;
+    for _ in 0..2500 {
+        let Ok(mut s) = send.clone().send_request(Request::get("https://a.test/").body(()).unwrap()).await else { break };
+        s.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        cancelled += 1;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    hs.send_data(Bytes::from_static(b"q2")).await.unwrap();
+    assert_eq!(h3_read2(&mut hs).await, b"q2", "the tunnel after {cancelled} cancelled requests");
+    drop(p);
+}
+
+/// stop_grace over HTTP/3: a connection told to go (GOAWAY) is closed once no request is open on
+/// it, so idle ones (a pooled connection, one that never asked) do not hold the stop for the whole
+/// grace; one with a stream open is waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_closes_idle_h3_connections() {
+    use bytes::Buf;
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let (tcp, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n    respond 200 \"ok\"\n}}\n");
+    // Idle ones alone: the stop is quick.
+    let mut p = run_conf(&conf, "stop_grace 6s\n", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let send = h3_conn(udp, "a.test").await;
+    let mut s = send.clone().send_request(Request::get("https://a.test/").body(()).unwrap()).await.unwrap();
+    s.finish().await.unwrap();
+    assert_eq!(s.recv_response().await.unwrap().status(), 200);
+    while s.recv_data().await.unwrap().is_some() {}
+    drop(s);
+    let (_ep, _raw) = quic_conn(udp, None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    signal(p.child.id(), "-TERM");
+    let took = ended(&mut p, Duration::from_secs(8)).expect("ended");
+    assert!(took < Duration::from_secs(2), "idle HTTP/3 connections held the stop {took:?}");
+    drop(p);
+    // A stream open: waited for, and it goes on.
+    let (tcp, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n    respond 200 \"ok\"\n}}\n");
+    let mut p = run_conf(&conf, "stop_grace 6s\n", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let h3 = h3_conn(udp, "a.test").await;
+    let mut hs = h3.clone().send_request(Request::post("https://a.test/api/video/Tun").header("content-type", "application/grpc").body(()).unwrap()).await.unwrap();
+    hs.send_data(Bytes::from_static(b"q1")).await.unwrap();
+    hs.recv_response().await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let mut d = hs.recv_data().await.unwrap().unwrap();
+        got.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    signal(p.child.id(), "-TERM");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(p.child.try_wait().unwrap().is_none(), "the stream open holds the stop");
+    hs.send_data(Bytes::from_static(b"q2")).await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let mut d = tokio::time::timeout(Duration::from_secs(3), hs.recv_data()).await.unwrap().unwrap().unwrap();
+        got.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    assert_eq!(got, b"q2", "and goes on");
+    hs.finish().await.unwrap();
+    drop(hs);
+    let took = ended(&mut p, Duration::from_secs(6)).expect("ended once the stream did");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop(p);
+}
+
+/// Two bytes of an HTTP/3 answer.
+async fn h3_read2(hs: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) -> Vec<u8> {
+    use bytes::Buf;
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let mut d = tokio::time::timeout(Duration::from_secs(3), hs.recv_data()).await.unwrap().unwrap().unwrap();
+        got.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    got
+}
+
+/// How long till the server closes this connection (it reads and drops what comes): None if it
+/// is still open after `within`.
+async fn closes_in<T: tokio::io::AsyncRead + Unpin>(mut io: T, within: Duration) -> Option<Duration> {
+    let t = std::time::Instant::now();
+    let mut buf = vec![0u8; 16384];
+    loop {
+        match tokio::time::timeout(within.saturating_sub(t.elapsed()), io.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return Some(t.elapsed()),
+            Ok(Ok(_)) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// idle_timeout: a connection with no request open is told to go and closed, also one that never
+/// opened any and one whose client does not react; HTTP/1.1's keep-alive has idle_timeout, its
+/// headers header_read_timeout from their first byte; a stream open is never cut, however quiet;
+/// over HTTP/3 too.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_are_closed() {
+    let h2c = h2c_echo(Arc::new(AtomicUsize::new(0))).await;
+    let (tls, udp) = (free_port(), free_port());
+    let conf = format!("http off\nlisten {tls}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    route /api/video/ {{ grpc h2c://127.0.0.1:{h2c} }}\n    respond 200 \"ok\"\n}}\n");
+    let p = run_conf(&conf, "idle_timeout 2s\nheader_read_timeout 1s\n", Some(tls));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    let silent = tokio::spawn(closes_in(tls_once(tls, "a.test", "h2", b"").await.unwrap(), Duration::from_secs(10)));
+    let mut mute = tls_once(tls, "a.test", "h2", b"").await.unwrap();
+    mute.write_all(preface).await.unwrap();
+    let mute = tokio::spawn(closes_in(mute, Duration::from_secs(10)));
+    // HTTP/1.1 that sends nothing: header_read_timeout from the connection's start.
+    let nothing = tokio::spawn(closes_in(tls_once(tls, "a.test", "http/1.1", b"").await.unwrap(), Duration::from_secs(10)));
+    // HTTP/1.1 kept alive past header_read_timeout after a request, then a request's first
+    // bytes and no more.
+    let mut slow = tls_once(tls, "a.test", "http/1.1", b"").await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
+    let mut got = Vec::new();
+    while !got.ends_with(b"ok") {
+        let mut b = [0u8; 4096];
+        let n = slow.read(&mut b).await.unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&b[..n]);
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let slow = closes_in(slow, Duration::from_secs(10)).await.expect("headers that do not come whole in header_read_timeout");
+    // Nothing at all, not even HTTP/2's preface: header_read_timeout, as with Caddy.
+    let silent = silent.await.unwrap().expect("an HTTP/2 connection that sends nothing is closed");
+    assert!(silent >= Duration::from_millis(800) && silent < Duration::from_millis(1800), "{silent:?}");
+    let mute = mute.await.unwrap().expect("one that does not react to the GOAWAY is closed too");
+    assert!(mute >= Duration::from_millis(1800), "{mute:?}");
+    assert!(slow >= Duration::from_millis(800), "{slow:?}");
+    let nothing = nothing.await.unwrap().expect("HTTP/1.1 that sends nothing is closed");
+    assert!(nothing < Duration::from_millis(1800), "HTTP/1.1 that sends nothing: {nothing:?}");
+    // A client that reacts: gone at once after idle_timeout.
+    let mut c = h2_client(tls, "a.test").await;
+    assert_eq!(c.send_request(Request::get("https://a.test/").body(empty()).unwrap()).await.unwrap().status(), 200);
+    let t = std::time::Instant::now();
+    while !c.is_closed() && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(c.is_closed() && t.elapsed() < Duration::from_millis(3500), "{:?}", t.elapsed());
+    // HTTP/1.1's keep-alive: idle_timeout, not header_read_timeout.
+    let mut h1 = h1_client(tls, "a.test", b"").await;
+    assert_eq!(h1.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h1.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.expect("kept past header_read_timeout").status(), 200);
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert!(h1.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.is_err(), "closed after idle_timeout");
+    // A stream open and quiet for twice idle_timeout: it goes on, on HTTP/2 and HTTP/3.
+    let mut c = h2_client(tls, "a.test").await;
+    let (gtx, grx) = mpsc::channel(4);
+    let mut req = Request::post("https://a.test/api/video/Tun").body(Chan(grx).map_err(|e| match e {}).boxed()).unwrap();
+    req.headers_mut().insert("content-type", "application/grpc".parse().unwrap());
+    let send = c.send_request(req);
+    gtx.send(Frame::data(Bytes::from_static(b"g1"))).await.unwrap();
+    let mut gbody = send.await.unwrap().into_body();
+    assert_eq!(gbody.frame().await.unwrap().unwrap().into_data().unwrap(), "g1");
+    let h3 = h3_conn(udp, "a.test").await;
+    let mut hs = h3.clone().send_request(Request::post("https://a.test/api/video/Tun").header("content-type", "application/grpc").body(()).unwrap()).await.unwrap();
+    hs.send_data(Bytes::from_static(b"q1")).await.unwrap();
+    hs.recv_response().await.unwrap();
+    assert_eq!(h3_read2(&mut hs).await, b"q1");
+    // An HTTP/3 connection whose request is done: GOAWAY and closed.
+    let (_ep, idle3) = quic_conn(udp, None).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    gtx.send(Frame::data(Bytes::from_static(b"g2"))).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), gbody.frame()).await.unwrap().unwrap().unwrap().into_data().unwrap(), "g2", "the h2 stream");
+    hs.send_data(Bytes::from_static(b"q2")).await.unwrap();
+    assert_eq!(h3_read2(&mut hs).await, b"q2", "the h3 stream");
+    assert!(idle3.close_reason().is_some(), "an idle HTTP/3 connection is closed");
+    drop(p);
+}
+
+/// idle_timeout 0, nginx's keep-alive off: a connection is closed once no request is open on it,
+/// but a fresh one has header_read_timeout to send its first.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_timeout_0_is_keep_alive_off() {
+    let tls = free_port();
+    let p = run_conf(&format!("http off\nlisten {tls}\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n"), "idle_timeout 0\nheader_read_timeout 2s\n", Some(tls));
+    let mut c = h2_client(tls, "a.test").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(c.send_request(Request::get("https://a.test/").body(empty()).unwrap()).await.expect("a fresh connection may ask").status(), 200);
+    let t = std::time::Instant::now();
+    while !c.is_closed() && t.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(c.is_closed() && t.elapsed() < Duration::from_secs(1), "closed after its request: {:?}", t.elapsed());
+    let mut h1 = h1_client(tls, "a.test", b"").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let r = h1.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    // As nginx: the answer says so, and the client does not reuse the connection.
+    assert_eq!(r.headers().get("connection").map(|v| v.as_bytes()), Some(&b"close"[..]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h1.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.is_err(), "no keep-alive");
+    drop(p);
+}
+
+/// The HEADERS frame of a GET (QPACK, the static table and literals).
+fn h3_get_headers(path: &str) -> Vec<u8> {
+    let mut b = vec![0x00, 0x00, 0xd1, 0xd7, 0x51, path.len() as u8];
+    b.extend_from_slice(path.as_bytes());
+    b.extend_from_slice(&[0x50, 6]);
+    b.extend_from_slice(b"a.test");
+    let mut f = vec![0x01, b.len() as u8];
+    f.extend_from_slice(&b);
+    f
+}
+
+/// A request whose headers are still coming when the idle timer runs out (its first byte before,
+/// the rest after, within header_read_timeout): answered, the connection kept for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_headers_coming_at_the_idle_end_are_answered() {
+    let (tcp, udp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tcp}\nlisten {udp} quic\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n"), "idle_timeout 2s\nheader_read_timeout 3s\n", Some(tcp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_e, c) = quic_conn(udp, Some(Duration::from_millis(400))).await;
+    let h = h3_get_headers("/");
+    let (mut s, mut r) = c.open_bi().await.unwrap();
+    s.write_all(&h).await.unwrap();
+    s.finish().unwrap();
+    assert!(!r.read_to_end(4096).await.unwrap().is_empty(), "the first answer");
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let (mut s, mut r) = c.open_bi().await.unwrap();
+    s.write_all(&h[..1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    s.write_all(&h[1..]).await.unwrap();
+    s.finish().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(4096)).await.expect("in time").expect("answered");
+    assert!(!got.is_empty());
+    drop(p);
 }

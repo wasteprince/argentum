@@ -40,6 +40,16 @@ pub enum Addr {
 
 /// The port `self` is: Argentum's TLS port, set once it listens.
 pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(443);
+/// Connections passed on now (the stop waits for them, up to stop_grace).
+pub static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl std::fmt::Display for Addr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -483,21 +493,25 @@ async fn serve(l: Listener, s: Arc<Socket>) {
         };
         let s = s.clone();
         let i = next.fetch_add(1, Ordering::Relaxed);
+        OPEN.fetch_add(1, Ordering::Relaxed);
+        let open = Open;
         tokio::spawn(async move {
+            let _open = open;
             let mut targets = &s.to;
             let mut pp = s.proxy_protocol;
             let client: Box<dyn Io> = match raw {
                 Some(mut t) => {
                     crate::server::low_latency(&t, &crate::tuning::for_streams());
                     if s.accept_proxy {
+                        // HAProxy's accept-proxy: a connection without the header is closed.
                         match crate::proxyproto::read_header(&mut t, crate::tuning::for_streams().proxy_protocol_timeout).await {
-                            Ok(Some(a)) => peer = a,
-                            Ok(None) => {}
-                            Err(_) => return,
+                            Ok(crate::proxyproto::Header::Client(a)) => peer = a,
+                            Ok(crate::proxyproto::Header::Local) => {}
+                            Ok(crate::proxyproto::Header::Missing) | Err(_) => return,
                         }
                     }
                     if !s.sni.is_empty() {
-                        if let Ok(crate::sni::Hello::Name(Some(name))) = crate::sni::peek(&t, crate::tuning::for_streams().sni_peek_timeout).await {
+                        if let Ok(crate::sni::Hello::Name(Some(name), _)) = crate::sni::peek(&t, crate::tuning::for_streams().sni_peek_timeout).await {
                             if let Some(r) = s.sni.iter().find(|r| r.names.iter().any(|p| crate::config::glob(p, &name))) {
                                 targets = &r.to;
                                 pp = r.proxy_protocol;

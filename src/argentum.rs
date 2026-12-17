@@ -636,6 +636,8 @@ struct Ports {
     tls: Vec<(u16, bool)>,
     quic: Vec<(u16, bool)>,
     pp: Vec<u16>,
+    /// Ports of `pp` where the header may be missing (`proxy-protocol optional`).
+    pp_optional: Vec<u16>,
     plain: Vec<(u16, bool)>,
     h3_all: bool,
 }
@@ -645,8 +647,24 @@ struct Listen {
     port: u16,
     plain: bool,
     quic: bool,
+    /// `quic-only`: UDP alone, no TCP socket on the port.
+    quic_only: bool,
     pp: bool,
+    /// `proxy-protocol optional`: upstream's way, the header taken if it is there.
+    pp_optional: bool,
     local: bool,
+}
+
+impl Listen {
+    /// The port's PROXY protocol mark, for plain and TLS ports alike.
+    fn mark_pp(&self, ports: &mut Ports) {
+        if self.pp && !ports.pp.contains(&self.port) {
+            ports.pp.push(self.port);
+        }
+        if self.pp && self.pp_optional && !ports.pp_optional.contains(&self.port) {
+            ports.pp_optional.push(self.port);
+        }
+    }
 }
 
 /// Маршрут после чтения.
@@ -2047,10 +2065,14 @@ impl P {
                 if !ports.plain.iter().any(|x| x.0 == l.port) {
                     ports.plain.push((l.port, l.local));
                 }
+                l.mark_pp(ports);
             } else {
                 add_tls_listen(l, cfg, ports);
             }
         }
+        // A site whose `listen` lines are all plain HTTP (hysteria2's masquerade on 127.0.0.1:4000)
+        // lives on them alone, as an nginx server does: no TLS ports, no certificate.
+        let plain_only = !b.listens.is_empty() && b.listens.iter().all(|l| l.plain);
         if b.scope.tls_off && http_ports.is_empty() {
             http_ports.push(80);
         }
@@ -2059,7 +2081,7 @@ impl P {
             hs.http_ports = http_ports;
             cfg.http_sites.push(hs);
         }
-        if b.scope.tls_off {
+        if b.scope.tls_off || plain_only {
             return Ok(());
         }
         if let Some((how, dom)) = b.scope.acme.clone() {
@@ -2125,15 +2147,20 @@ impl P {
         let Some(dst) = dst.strip_prefix('$') else { return fail(d, format!("{dst}: не $переменная")) };
         self.vars(d, &src);
         self.made(dst);
-        let mut g = crate::script::Geo { source: src, default: String::new(), nets: Vec::new(), ranges: Vec::new(), index: Vec::new() };
+        let mut g = crate::script::Geo::new(src);
         let ranges = d.items().iter().any(|e| e.name == "ranges" && e.args.is_empty());
-        let mut deleted = Vec::new();
         for e in d.items() {
             let val = e.arg(0).unwrap_or("").to_string();
             match (e.name.as_str(), e.args.len()) {
                 ("ranges", 0) => {}
                 ("default", 1) => g.default = val,
-                ("delete", 1) => deleted.push(Net::parse(&val).ok_or_else(|| Error { line: e.line, msg: format!("{}: geo: delete {val}: не сеть", e.file) })?),
+                ("delete", 1) => g.deleted.push(Net::parse(&val).ok_or_else(|| Error { line: e.line, msg: format!("{}: geo: delete {val}: not a network", e.file) })?),
+                // A file of networks read again by itself when it changes.
+                ("list", 2) => {
+                    let path = std::path::Path::new(&val);
+                    let path = if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&e.file).parent().unwrap_or(std::path::Path::new(".")).join(path) };
+                    g.lists.push((path, e.args[1].clone()));
+                }
                 (k, 1) if ranges && k.contains('-') => {
                     let (a, b) = k.split_once('-').unwrap_or((k, k));
                     let (Ok(a), Ok(b)) = (a.parse(), b.parse()) else { return fail(e, format!("{k}: не диапазон")) };
@@ -2146,7 +2173,6 @@ impl P {
                 _ => return fail(e, "сеть и значение"),
             }
         }
-        g.nets.retain(|(n, _)| !deleted.contains(n));
         g.finish();
         Ok((dst.to_string(), g))
     }
@@ -2359,10 +2385,10 @@ fn retry_of(d: &Dir) -> Result<Retry, Error> {
     Ok((tries, status, within))
 }
 
-/// `listen ADDR [http|tls] [quic] [proxy-protocol] [local] [mode 0666]`.
+/// `listen ADDR [http|tls] [quic|quic-only] [proxy-protocol [optional]] [local] [mode 0666]`.
 fn listen_of(d: &Dir) -> Result<Listen, Error> {
     let Some(addr) = d.arg(0) else { return fail(d, "порт, host:port или unix:/путь") };
-    let mut l = Listen { unix: None, port: 0, plain: false, quic: false, pp: false, local: false };
+    let mut l = Listen { unix: None, port: 0, plain: false, quic: false, quic_only: false, pp: false, pp_optional: false, local: false };
     let mut explicit = None;
     let mut mode = None;
     let mut o = Opts::new(d, &d.args[1..]);
@@ -2371,11 +2397,22 @@ fn listen_of(d: &Dir) -> Result<Listen, Error> {
             "http" | "plain" => explicit = Some(true),
             "tls" | "ssl" | "https" => explicit = Some(false),
             "quic" | "http3" | "h3" => l.quic = true,
+            "quic-only" => {
+                l.quic = true;
+                l.quic_only = true;
+            }
             "proxy-protocol" | "accept-proxy" => l.pp = true,
+            "optional" => l.pp_optional = true,
             "local" => l.local = true,
             "mode" => mode = Some(u32::from_str_radix(&o.val(&k)?, 8).map_err(|_| Error { line: d.line, msg: format!("{}: listen: mode: не права", d.file) })?),
-            other => return fail(d, format!("{other}: http, tls, quic, proxy-protocol, local, mode")),
+            other => return fail(d, format!("{other}: http, tls, quic, quic-only, proxy-protocol [optional], local, mode")),
         }
+    }
+    if l.pp_optional && !l.pp {
+        return fail(d, "optional: after proxy-protocol");
+    }
+    if l.quic_only && (l.pp || explicit == Some(true)) {
+        return fail(d, "quic-only: UDP alone, neither http nor proxy-protocol");
     }
     if addr.starts_with("unix:") || addr.starts_with('/') || addr.starts_with('@') {
         let raw = addr.strip_prefix("unix:").unwrap_or(addr);
@@ -2386,6 +2423,9 @@ fn listen_of(d: &Dir) -> Result<Listen, Error> {
         let Some(u) = unix_socket(path) else { return fail(d, format!("{addr}: не путь к сокету")) };
         if explicit == Some(true) {
             return fail(d, "unix-сокет — только для TLS (простой HTTP на сокете не поддерживается)");
+        }
+        if l.quic {
+            return fail(d, "quic: on a UDP port, not a Unix socket");
         }
         l.unix = Some((u.trim_start_matches("unix:").to_string(), mode.or(m).or(Some(0o666))));
         return Ok(l);
@@ -2465,13 +2505,14 @@ fn add_tls_listen(l: &Listen, cfg: &mut Config, ports: &mut Ports) {
             }
         }
         None => {
-            ports.tls.push((l.port, l.local));
             if l.quic && !ports.quic.iter().any(|q| q.0 == l.port) {
                 ports.quic.push((l.port, l.local));
             }
-            if l.pp && !ports.pp.contains(&l.port) {
-                ports.pp.push(l.port);
+            if l.quic_only {
+                return;
             }
+            ports.tls.push((l.port, l.local));
+            l.mark_pp(ports);
         }
     }
 }
@@ -2548,6 +2589,7 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
                     if !ports.plain.iter().any(|x| x.0 == l.port) {
                         ports.plain.push((l.port, l.local));
                     }
+                    l.mark_pp(&mut ports);
                 } else {
                     add_tls_listen(&l, &mut cfg, &mut ports);
                 }
@@ -2675,7 +2717,9 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
     tls.dedup();
     cfg.https_local_ports = tls.iter().copied().filter(|p| ports.tls.iter().filter(|(q, _)| q == p).all(|(_, l)| *l)).collect();
     match tls.as_slice() {
-        [] if !cfg.unix_listens.is_empty() => cfg.https_local = true,
+        // Sites on Unix sockets alone or on `quic-only` ports alone: a TLS port of their own on
+        // 127.0.0.1; neither 443 nor the HTTP/3 port is taken on TCP.
+        [] if !cfg.unix_listens.is_empty() || !ports.quic.is_empty() => cfg.https_local = true,
         [] => {}
         [one] => cfg.https_port = Some(*one),
         many => {
@@ -2701,6 +2745,8 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
         }
         ports.pp.sort();
         cfg.pp_ports = ports.pp.clone();
+        ports.pp_optional.sort();
+        cfg.pp_optional = ports.pp_optional.clone();
     }
     // Простой HTTP: 80 (иначе первый) — главный.
     let mut plain = ports.plain.clone();
@@ -2713,8 +2759,9 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
     }
     if !plain.is_empty() {
         let main = plain.iter().position(|(p, _)| *p == 80).unwrap_or(0);
-        let (mp, _) = plain.remove(main);
+        let (mp, ml) = plain.remove(main);
         cfg.http_port = Some(mp);
+        cfg.http_local = ml;
         cfg.http_listens = plain;
     } else if http_off || cfg.https_local {
         cfg.http_port = Some(0);
@@ -2847,7 +2894,7 @@ cache-zone main /var/cache/ag max-size 1g inactive 1h
 
 map $http_upgrade $conn { default upgrade; '' close }
 map $host $back hostnames { *.a.test a; default b }
-geo $remote_addr $office { default 0; 10.0.0.0/8 1 }
+geo $remote_addr $office { default 0; 10.0.0.0/8 1; list /nonexistent/cn.lst cn; list lists/a.lst a }
 split $remote_addr $bucket { 30% a; * b }
 mime { text/x-foo foo .bar }
 
@@ -2958,6 +3005,10 @@ stream 9443 accept-proxy {
         assert_eq!(c.types.get("bar").map(String::as_str), Some("text/x-foo"));
         assert!(c.defs.maps.contains_key("conn") && c.defs.maps.contains_key("bucket") && c.defs.geos.contains_key("office"));
         assert!(c.defs.maps["back"].hostnames);
+        let office = &c.defs.geos["office"];
+        assert_eq!(office.lists[0], ("/nonexistent/cn.lst".into(), "cn".to_string()));
+        assert!(office.lists[1].0.ends_with("lists/a.lst"));
+        assert_eq!(crate::script::geo(office, "10.1.1.1"), "1");
 
         let s = &c.sites[0];
         assert_eq!(s.hosts, vec!["a.test", "b.test", "*.b.test"]);

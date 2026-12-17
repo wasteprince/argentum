@@ -10,7 +10,6 @@ use std::sync::Arc;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
 use crate::body::{empty, Body, BoxError};
@@ -609,7 +608,61 @@ fn error_answer(code: u16, adds: &[(String, String)]) -> Response<Body> {
     r
 }
 
-async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: Request<B>, https: bool, host: String) -> Result<Response<Body>, BoxError> {
+/// A request's answer; the places it holds in conn-limit zones are held until its body ends.
+async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, req: Request<B>, https: bool, host: String) -> Result<Response<Body>, BoxError> {
+    let mut slots = Vec::new();
+    let r = serve_in(compiled, site, c, req, https, host, &mut slots).await;
+    if slots.is_empty() {
+        return r;
+    }
+    r.map(|resp| resp.map(|b| crate::body::hold(b, slots)))
+}
+
+/// nginx's preaccess phase: limit_conn, then limit_req, once a request; an empty key is not
+/// limited. Err: the status the request is refused with.
+async fn limit(px: &Proxy, env: &mut crate::script::Env<'_>, ip: IpAddr, slots: &mut Vec<crate::limits::ConnSlot>) -> Result<(), u16> {
+    for l in &px.limit_conn {
+        let k = env.render(&l.key);
+        if k.is_empty() {
+            continue;
+        }
+        let z = crate::limits::conn_zone(&l.zone);
+        match z.take(&k, l.max) {
+            Some(slot) => {
+                crate::limits::count(&z.counts, &crate::limits::Verdict::Pass, false);
+                slots.push(slot);
+            }
+            None => {
+                crate::limits::count(&z.counts, &crate::limits::Verdict::Reject, l.dry_run);
+                if !l.dry_run {
+                    crate::log::error("limit_conn", &format!("limiting connections by zone \"{}\", client: {ip}", l.zone));
+                    return Err(l.status);
+                }
+            }
+        }
+    }
+    for l in &px.limit_req {
+        let k = env.render(&l.key);
+        if k.is_empty() {
+            continue;
+        }
+        let z = crate::limits::req_zone(&l.zone);
+        let v = z.check(&k, l.rate, l.burst, l.delay);
+        crate::limits::count(&z.counts, &v, l.dry_run);
+        match v {
+            crate::limits::Verdict::Reject if !l.dry_run => {
+                crate::log::error("limit_req", &format!("limiting requests by zone \"{}\", client: {ip}", l.zone));
+                return Err(l.status);
+            }
+            crate::limits::Verdict::Delay(d) if !l.dry_run => tokio::time::sleep(d).await,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: Request<B>, https: bool, host: String, slots: &mut Vec<crate::limits::ConnSlot>) -> Result<Response<Body>, BoxError> {
     // ssl_verify_client on: no certificate, or one that failed its check: nginx's 400.
     if let Some(cc) = c.client_cert.as_deref().filter(|cc| cc.mode == Some(crate::config::ClientMode::Required) && cc.verify != "SUCCESS") {
         let what = if cc.verify == "NONE" { "No required SSL certificate was sent" } else { "The SSL certificate error" };
@@ -638,8 +691,6 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
 
     // nginx's part: the server's script, the location, its script, access, files, error pages.
     let mut key = None;
-    let mut req_keys = Vec::new();
-    let mut conn_keys = Vec::new();
     let mut set = Vec::new();
     let mut adds_vars = Vec::new();
     let mut subs: Vec<(String, String)> = Vec::new();
@@ -668,6 +719,7 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
         let mut internal = false;
         let mut error_used = false;
         let mut status_as: Option<u16> = None;
+        let mut limited = false;
         let mut steps = 0;
         let mut found: Option<(&Proxy, Option<&Vec<Encoding>>)> = None;
         let act: Act = 'look: loop {
@@ -711,6 +763,16 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
                         crate::script::Outcome::Answer(r) => answer = Some(r),
                         _ => {}
                     }
+                }
+            }
+            // The limits (preaccess): after the rewrites, before access and the content; not for an
+            // answer of a script (nginx's return is the rewrite phase's), nor for 444.
+            if err.is_none() && answer.is_none() && !limited && (!px.limit_conn.is_empty() || !px.limit_req.is_empty()) && !px.respond.as_ref().is_some_and(|r| r.code == 444) {
+                limited = true;
+                match limit(px, &mut env, client.ip(), slots).await {
+                    Ok(()) => {}
+                    Err(444) => break Act::Close,
+                    Err(code) => err = Some(code),
                 }
             }
             let ip = client.ip();
@@ -1028,8 +1090,6 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
                 }
                 cache_req = Some((rule.clone(), k, bypass, no_cache));
             }
-            req_keys = proxy.limit_req.iter().map(|l| env.render(&l.key)).collect();
-            conn_keys = proxy.limit_conn.iter().map(|l| env.render(&l.key)).collect();
             set = proxy.set_headers.iter().map(|(k, t)| (k.to_ascii_lowercase(), env.render(&with_ph(t)))).collect();
             adds_vars = proxy.add_headers.iter().map(|(k, t)| (k.clone(), env.render(t))).collect();
             // The URI: a rewritten one goes whole; else the location's prefix swapped.
@@ -1151,44 +1211,6 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
         return Ok(own(StatusCode::OK));
     };
 
-    // limit_conn, then limit_req (nginx's order): an empty key is not limited.
-    let mut _conn_slots = Vec::new();
-    for (l, k) in proxy.limit_conn.iter().zip(&conn_keys) {
-        if k.is_empty() {
-            continue;
-        }
-        let z = crate::limits::conn_zone(&l.zone);
-        match z.take(k, l.max) {
-            Some(slot) => {
-                crate::limits::count(&z.counts, &crate::limits::Verdict::Pass, false);
-                _conn_slots.push(slot);
-            }
-            None => {
-                crate::limits::count(&z.counts, &crate::limits::Verdict::Reject, l.dry_run);
-                if !l.dry_run {
-                    crate::log::error("limit_conn", &format!("limiting connections by zone \"{}\", client: {}", l.zone, client.ip()));
-                    return Ok(own(StatusCode::from_u16(l.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)));
-                }
-            }
-        }
-    }
-    for (l, k) in proxy.limit_req.iter().zip(&req_keys) {
-        if k.is_empty() {
-            continue;
-        }
-        let z = crate::limits::req_zone(&l.zone);
-        let v = z.check(k, l.rate, l.burst, l.delay);
-        crate::limits::count(&z.counts, &v, l.dry_run);
-        match v {
-            crate::limits::Verdict::Reject if !l.dry_run => {
-                crate::log::error("limit_req", &format!("limiting requests by zone \"{}\", client: {}", l.zone, client.ip()));
-                return Ok(own(StatusCode::from_u16(l.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)));
-            }
-            crate::limits::Verdict::Delay(d) if !l.dry_run => tokio::time::sleep(d).await,
-            _ => {}
-        }
-    }
-
     let sticky = lb.sticky.as_ref().and_then(|s| crate::balance::cookie(req.headers(), &s.cookie)).map(str::to_string);
     let enc = enc.and_then(|e| crate::encode::pick(req.headers(), e)).filter(|_| req.method() != http::Method::HEAD);
     let kinds_h1 = proxy.upstreams.iter().all(|u| matches!(u.kind, UpstreamKind::H1 | UpstreamKind::H1Tls));
@@ -1241,7 +1263,8 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
         }
     }
     let resend = resend.map(|(m, _)| (m, parts.headers.clone()));
-    let mut out = Some(Request::from_parts(parts, body.map_err(Into::into).boxed()));
+    let body = crate::body::coalesce(body.map_err(Into::into).boxed(), crate::body::COALESCE);
+    let mut out = Some(Request::from_parts(parts, body));
 
     let peers_n = group.peers.load().len() as u32;
     let tries = if lb.tries == 0 { peers_n.max(1) } else { lb.tries };
@@ -1282,7 +1305,7 @@ async fn serve<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: R
         shape(&mut req, up, &up_host, &pq);
 
         if let Some(client_side) = client_side {
-            let mut r = tunnel(lease, req, client_side, client, c.local, c.sni.as_deref()).await;
+            let mut r = tunnel(lease, std::mem::take(slots), req, client_side, client, c.local, c.sni.as_deref()).await;
             add_plain(&mut r, &adds_vars);
             return Ok(r);
         }
@@ -1574,7 +1597,7 @@ fn add_via(h: &mut HeaderMap, v: Version) {
 }
 
 /// An upgrade (WebSocket): the upstream answers 101, then both sides are joined as raw streams.
-async fn tunnel(lease: crate::balance::Lease, req: Request<Body>, client_side: hyper::upgrade::OnUpgrade, client: SocketAddr, local: SocketAddr, sni: Option<&str>) -> Response<Body> {
+async fn tunnel(lease: crate::balance::Lease, slots: Vec<crate::limits::ConnSlot>, req: Request<Body>, client_side: hyper::upgrade::OnUpgrade, client: SocketAddr, local: SocketAddr, sni: Option<&str>) -> Response<Body> {
     let mut resp = match crate::upstream::send_upgrade(&lease.peer.up, req, client, local).await {
         Ok(r) => r,
         Err(e) => {
@@ -1586,7 +1609,7 @@ async fn tunnel(lease: crate::balance::Lease, req: Request<Body>, client_side: h
     lease.answered(resp.status().as_u16());
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         let ver = resp.version();
-        let mut r = resp.map(|b| crate::body::hold(b.map_err(|e| Box::new(e) as BoxError).boxed(), lease));
+        let mut r = resp.map(|b| crate::body::hold(b.map_err(|e| Box::new(e) as BoxError).boxed(), (lease, slots)));
         strip_hop(r.headers_mut(), false);
         passed_on(r.headers_mut(), ver);
         return r;
@@ -1594,13 +1617,12 @@ async fn tunnel(lease: crate::balance::Lease, req: Request<Body>, client_side: h
     let up_side = hyper::upgrade::on(&mut resp);
     let tunnel_buffer = crate::tuning::for_host(sni).tunnel_buffer;
     tokio::spawn(async move {
-        // The server counts the tunnel in flight while it is open.
-        let _lease = lease;
+        // The server counts the tunnel in flight while it is open, and so do the limits.
+        let _lease = (lease, slots);
         let (Ok(a), Ok(b)) = (client_side.await, up_side.await) else { return };
         let mut a = TokioIo::new(a);
         let mut b = TokioIo::new(b);
-        let buf = tunnel_buffer;
-        let _ = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, buf, buf).await;
+        let _ = crate::body::pipe(&mut a, &mut b, tunnel_buffer).await;
     });
     // The 101: the upstream's headers, the proxy's own name, no Via.
     let mut r = resp.map(|_| empty());
@@ -1612,7 +1634,7 @@ async fn tunnel(lease: crate::balance::Lease, req: Request<Body>, client_side: h
 
 /// Port 80: everything to https, as Caddy does (308), or as the nginx.conf's `return` says.
 /// A plain HTTP port: its sites (nginx's servers without ssl), else the redirect to https.
-pub async fn plain(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Conn>, req: Request<Incoming>) -> Result<Response<Body>, BoxError> {
+pub async fn plain<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Conn>, req: Request<B>) -> Result<Response<Body>, BoxError> {
     // Let's Encrypt's HTTP-01 for a certificate Argentum is issuing: before everything else.
     if req.uri().path().starts_with(crate::acme::CHALLENGE_PATH) {
         if let Some(answer) = crate::acme::http_answer(req.uri().path()) {
@@ -1634,7 +1656,7 @@ pub async fn plain(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Conn>, req: R
     redirect(state, req).await
 }
 
-pub async fn redirect(state: Arc<arc_swap::ArcSwap<Compiled>>, req: Request<Incoming>) -> Result<Response<Body>, BoxError> {
+pub async fn redirect<B>(state: Arc<arc_swap::ArcSwap<Compiled>>, req: Request<B>) -> Result<Response<Body>, BoxError> {
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(|h| h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map(|(h, _)| h).unwrap_or(h).to_ascii_lowercase());
     let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
     let compiled = state.load();

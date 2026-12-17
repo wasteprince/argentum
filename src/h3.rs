@@ -12,6 +12,7 @@ use bytes::{Buf, Bytes};
 use http::{Request, Response};
 use http_body::Frame;
 use http_body_util::BodyExt;
+use quinn::crypto::ServerConfig as _;
 use tokio::sync::mpsc;
 
 use crate::body::BoxError;
@@ -42,14 +43,17 @@ impl hyper::body::Body for H3Body {
     }
 }
 
-/// The TLS config for QUIC: the same certificates, ALPN h3, TLS 1.3 alone.
+/// The TLS config for QUIC: the same certificates, ALPN h3, TLS 1.3 alone; the key exchange
+/// group chosen from the client's hello as on TCP (tls_groups).
 fn quic_config(resolver: Arc<crate::tls::Resolver>) -> Result<quinn::ServerConfig, String> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut c = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?.with_no_client_auth().with_cert_resolver(resolver);
-    c.alpn_protocols = vec![b"h3".to_vec()];
-    c.max_early_data_size = 0;
-    let q = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(c)).map_err(|e| e.to_string())?;
-    let mut sc = quinn::ServerConfig::with_crypto(Arc::new(q));
+    let configs = crate::tls::Configs::new(|provider, _| {
+        let mut c = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).expect("TLS 1.3").with_no_client_auth().with_cert_resolver(resolver.clone());
+        c.alpn_protocols = vec![b"h3".to_vec()];
+        c.max_early_data_size = 0;
+        c
+    });
+    let grouped = Grouped(configs.map(|c| quinn::crypto::rustls::QuicServerConfig::try_from(c.clone()).map(Arc::new).map_err(|e| e.to_string()))?);
+    let mut sc = quinn::ServerConfig::with_crypto(Arc::new(grouped));
     let mut t = quinn::TransportConfig::default();
     let tn = crate::tuning::get();
     // Idle as nginx's QUIC (3 min), pings as HTTP/2's keepalive.
@@ -61,8 +65,101 @@ fn quic_config(resolver: Arc<crate::tls::Resolver>) -> Result<quinn::ServerConfi
     t.receive_window(quinn::VarInt::from_u64(win.saturating_mul(4)).unwrap_or(quinn::VarInt::MAX));
     t.send_window(win.saturating_mul(4));
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(tn.h2_max_streams.clamp(1, 100_000)));
+    // BBR, as Linux's TCP has it: quinn's Cubic carried 4 Mbit/s over a line that loses 0.5% (src/h3cc.rs).
+    t.congestion_controller_factory(Arc::new(crate::h3cc::Factory { initial_window: crate::h3cc::INITIAL_WINDOW }));
     sc.transport_config(Arc::new(t));
     Ok(sc)
+}
+
+/// QUIC's TLS with the group and the order of cipher suites chosen from the hello, as on TCP
+/// (quic-go's are crypto/tls's): the session starts on every group's config, and once the
+/// ClientHello (in CRYPTO frames) is whole, the config it gets takes over before it has read a
+/// byte.
+struct Grouped(crate::tls::Configs<Arc<quinn::crypto::rustls::QuicServerConfig>>);
+
+impl quinn::crypto::ServerConfig for Grouped {
+    fn initial_keys(&self, version: u32, dst_cid: &quinn::ConnectionId) -> Result<quinn::crypto::Keys, quinn::crypto::UnsupportedVersion> {
+        self.0.all.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &quinn::ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.0.all.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
+        let inner = self.0.all.clone().start_session(version, params);
+        Box::new(Choosing { cfg: self, version, params: *params, inner, hello: Some(Vec::new()) })
+    }
+}
+
+struct Choosing {
+    cfg: Arc<Grouped>,
+    version: u32,
+    params: quinn_proto::transport_parameters::TransportParameters,
+    inner: Box<dyn quinn::crypto::Session>,
+    /// The ClientHello's bytes so far; none once the session of its group has them.
+    hello: Option<Vec<u8>>,
+}
+
+impl quinn::crypto::Session for Choosing {
+    fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.handshake_data()
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn quinn::crypto::HeaderKey>, Box<dyn quinn::crypto::PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        let Some(hello) = self.hello.as_mut() else { return self.inner.read_handshake(buf) };
+        hello.extend_from_slice(buf);
+        // A handshake message: its type (1, ClientHello), its length in three bytes.
+        let whole = hello.len() >= 4 && hello.len() >= 4 + ((hello[1] as usize) << 16 | (hello[2] as usize) << 8 | hello[3] as usize);
+        if !whole && hello.len() < 1 << 16 {
+            return Ok(false);
+        }
+        let hello = self.hello.take().unwrap_or_default();
+        if let crate::sni::Hello::Name(_, h) = crate::sni::parse(&hello) {
+            self.inner = self.cfg.0.get(Some(&h)).start_session(self.version, &self.params);
+        }
+        self.inner.read_handshake(&hello)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<quinn_proto::transport_parameters::TransportParameters>, quinn_proto::TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
+        self.inner.write_handshake(buf)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: &quinn::ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(&self, output: &mut [u8], label: &[u8], context: &[u8]) -> Result<(), quinn::crypto::ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
 }
 
 /// A UDP socket for the port, as the TCP ones: both address families, others may share it.
@@ -93,12 +190,21 @@ pub fn start(port: u16, local: bool, resolver: Arc<crate::tls::Resolver>, routes
     let sc = quic_config(resolver)?;
     let sock = udp(port, local).map_err(|e| format!("UDP port {port}: {e}"))?;
     let ep = quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(sc), sock, Arc::new(quinn::TokioRuntime)).map_err(|e| format!("UDP port {port}: {e}"))?;
+    // The stop: no new connections; those open get GOAWAY and go on.
+    let quiet = ep.clone();
+    tokio::spawn(async move {
+        crate::server::stopping().await;
+        quiet.set_server_config(None);
+    });
     tokio::spawn(async move {
         while let Some(inc) = ep.accept().await {
             let routes = routes.clone();
             tokio::spawn(async move {
                 let Ok(conn) = inc.await else { return };
+                crate::server::H3_ACCEPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::server::H3_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 connection(conn, port, routes).await;
+                crate::server::H3_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
         }
     });
@@ -119,19 +225,60 @@ async fn connection(conn: quinn::Connection, port: u16, routes: Arc<arc_swap::Ar
         return;
     }
     let c = Arc::new(crate::proxy::Conn { peer, local, trusted, sni, client_cert: None });
-    let Ok(mut h3c) = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await else { return };
+    let watch = crate::h3io::Watch::default();
+    let closed = conn.clone();
+    let Ok(mut h3c) = h3::server::Connection::<_, Bytes>::new(crate::h3io::Connection::new(conn, watch.clone())).await else { return };
+    let busy = crate::busy::Busy::quic(closed.clone());
+    let tn = crate::tuning::for_host(c.sni.as_deref());
+    let mut going = false;
     loop {
-        match h3c.accept().await {
+        let next = tokio::select! {
+            next = h3c.accept() => next,
+            // The stop, no request for idle_timeout (QUIC's own idle time is kept up by the
+            // client's pings), or too many streams without a request: GOAWAY.
+            _ = async { tokio::select! { _ = crate::server::stopping() => {}, _ = busy.idle(tn.idle_timeout, tn.header_read_timeout) => {}, _ = busy.draining() => {} } }, if !going => {
+                going = true;
+                let _ = h3c.shutdown(0).await;
+                continue;
+            }
+            // Told to go: closed once its requests are done, not when the client gets to it.
+            _ = busy.quiet(), if going => break,
+        };
+        match next {
             Ok(Some(resolver)) => {
-                let (c, routes) = (c.clone(), routes.clone());
+                let (c, routes, watch, busy) = (c.clone(), routes.clone(), watch.clone(), busy.clone());
+                let wait = tn.header_read_timeout;
+                // A stream whose headers are still coming keeps the connection (from the idle
+                // timer and a GOAWAY's close) for header_read_timeout at most: its request is
+                // answered, and one that has no headers by then keeps nothing up.
+                let held = busy.hold();
                 tokio::spawn(async move {
-                    let Ok((req, stream)) = resolver.resolve_request().await else { return };
-                    request(req, stream, c, routes).await;
+                    let _held = held;
+                    let Ok(Ok((req, stream))) = tokio::time::timeout(wait, resolver.resolve_request()).await else {
+                        busy.headless();
+                        return;
+                    };
+                    // The client stops the stream, or the connection ends: the request is dropped
+                    // where it is (waiting for the upstream's answer or its next bytes), and with
+                    // it the upstream's stream, as Caddy cancels the request's context.
+                    match watch.take(stream.send_id()) {
+                        Some(stopped) => {
+                            tokio::select! {
+                                _ = request(req, stream, c, routes) => {}
+                                _ = stopped => {}
+                            }
+                        }
+                        None => request(req, stream, c, routes).await,
+                    }
                 });
             }
-            Ok(None) | Err(_) => return,
+            // The connection is done with requests: it lives while its requests do.
+            Ok(None) | Err(_) => break,
         }
     }
+    busy.quiet().await;
+    drop(h3c);
+    closed.close(quinn::VarInt::from_u32(0x0100), b"");
 }
 
 async fn request<S>(req: Request<()>, stream: h3::server::RequestStream<S, Bytes>, c: Arc<crate::proxy::Conn>, routes: Arc<arc_swap::ArcSwap<crate::proxy::Compiled>>)
@@ -148,7 +295,12 @@ where
     if !bodiless {
         tokio::spawn(async move {
             loop {
-                match recv.recv_data().await {
+                // The request gone (answered, or dropped): the client's body is not waited for.
+                let got = tokio::select! {
+                    got = recv.recv_data() => got,
+                    _ = tx.closed() => return,
+                };
+                match got {
                     Ok(Some(mut b)) => {
                         let d = b.copy_to_bytes(b.remaining());
                         if tx.send(Ok(Frame::data(d))).await.is_err() {

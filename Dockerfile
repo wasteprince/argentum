@@ -4,6 +4,7 @@ RUN apk add --no-cache musl-dev gcc g++ make cmake perl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY vendor ./vendor
 COPY examples ./examples
 COPY settings.conf ./
 RUN cargo build --release --bin argentum

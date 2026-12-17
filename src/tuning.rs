@@ -114,6 +114,9 @@ pub struct Tuning {
     // Timeouts (None: never).
     pub tls_handshake_timeout: Duration,
     pub header_read_timeout: Duration,
+    /// A client connection with no request open this long is told to go and closed (HTTP/1.1's
+    /// keep-alive, HTTP/2's and HTTP/3's connections); one with a request open never is.
+    pub idle_timeout: Duration,
     pub proxy_protocol_timeout: Duration,
     pub upstream_connect_timeout: Duration,
     pub upstream_idle_timeout: Duration,
@@ -140,6 +143,9 @@ pub struct Tuning {
     pub tls_tickets: bool,
     pub tls_min_version: u8,
     pub tls_unknown_name: UnknownName,
+    /// The key exchange groups, in the server's order (a group the client sent a share of comes
+    /// before one that needs another round trip).
+    pub tls_groups: Vec<Group>,
     // Compression.
     pub compress: bool,
     pub zstd_level: i32,
@@ -156,6 +162,54 @@ pub struct Tuning {
     pub api_listen: Option<String>,
     /// Changes through it (servers added, weighed, drained, taken away).
     pub api_write: bool,
+    /// nginx's stub_status (for collectors that read it): `unix:/path` or `host:port`; none: off.
+    pub status_listen: Option<String>,
+    // Stopping.
+    /// On SIGTERM: no new connections, the open ones have this long to end; zero: at once.
+    pub stop_grace: Duration,
+}
+
+/// A key exchange group of `tls_groups`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    X25519Mlkem768,
+    X25519,
+    Secp256r1,
+    Secp384r1,
+}
+
+impl Group {
+    pub const DEFAULT: [Group; 4] = [Group::X25519Mlkem768, Group::X25519, Group::Secp256r1, Group::Secp384r1];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::X25519Mlkem768 => "x25519mlkem768",
+            Group::X25519 => "x25519",
+            Group::Secp256r1 => "secp256r1",
+            Group::Secp384r1 => "secp384r1",
+        }
+    }
+
+    fn from(w: &str) -> Option<Group> {
+        Some(match w.to_ascii_lowercase().as_str() {
+            "x25519mlkem768" => Group::X25519Mlkem768,
+            "x25519" => Group::X25519,
+            "secp256r1" | "p-256" | "p256" | "prime256v1" => Group::Secp256r1,
+            "secp384r1" | "p-384" | "p384" => Group::Secp384r1,
+            _ => return None,
+        })
+    }
+
+    /// The group as rustls has it.
+    pub fn kx(self) -> &'static dyn rustls::crypto::SupportedKxGroup {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        match self {
+            Group::X25519Mlkem768 => kx_group::X25519MLKEM768,
+            Group::X25519 => kx_group::X25519,
+            Group::Secp256r1 => kx_group::SECP256R1,
+            Group::Secp384r1 => kx_group::SECP384R1,
+        }
+    }
 }
 
 /// What a TLS hello for a name no site has gets.
@@ -194,6 +248,7 @@ impl Default for Tuning {
             max_header_size: 1 << 20,
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(65),
             proxy_protocol_timeout: Duration::from_secs(5),
             upstream_connect_timeout: Duration::from_secs(10),
             upstream_idle_timeout: Duration::from_secs(60),
@@ -216,6 +271,7 @@ impl Default for Tuning {
             tls_tickets: true,
             tls_min_version: 12,
             tls_unknown_name: UnknownName::Refuse,
+            tls_groups: Group::DEFAULT.to_vec(),
             compress: true,
             zstd_level: 3,
             gzip_level: 5,
@@ -226,6 +282,8 @@ impl Default for Tuning {
             log_same_error_every: Duration::from_secs(1),
             api_listen: None,
             api_write: false,
+            status_listen: None,
+            stop_grace: Duration::ZERO,
         }
     }
 }
@@ -242,23 +300,45 @@ pub fn size(v: &str) -> Option<usize> {
     num.parse::<usize>().ok()?.checked_mul(mul)
 }
 
-/// A time: 500ms, 10s, 5m, 1h, 1d; `off` and 0 for never.
+/// A time: 500ms, 10s, 5m, 1h, 1d; as nginx writes them too (web_header_timeout and its like
+/// hold nginx's): a bare number of seconds (30), several at once from the largest (1m30s,
+/// 1h 30m), w, M (30 days) and y (365 days). `off`, `never` and 0 for never.
 pub fn duration(v: &str) -> Option<Option<Duration>> {
-    let v = v.trim().to_ascii_lowercase();
-    if v == "off" || v == "0" || v == "never" {
+    let v = v.trim();
+    if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("never") {
         return Some(None);
     }
-    let split = v.find(|c: char| !c.is_ascii_digit())?;
-    let n: u64 = v[..split].parse().ok()?;
-    let d = match &v[split..] {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        "h" => Duration::from_secs(n * 3600),
-        "d" => Duration::from_secs(n * 86400),
-        _ => return None,
-    };
-    Some(Some(d))
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Some(Duration::from_secs(v.parse().ok()?)));
+    }
+    let mut total = Duration::ZERO;
+    let mut rest = v;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| !c.is_ascii_digit())?;
+        if split == 0 {
+            return None;
+        }
+        let n: u64 = rest[..split].parse().ok()?;
+        rest = &rest[split..];
+        let unit = if rest.starts_with("ms") { "ms" } else { rest.get(..1)? };
+        let secs = |k: u64| n.checked_mul(k).map(Duration::from_secs);
+        total = total.checked_add(match unit {
+            "ms" => Duration::from_millis(n),
+            "s" => Duration::from_secs(n),
+            "m" => secs(60)?,
+            "h" => secs(3600)?,
+            "d" => secs(86_400)?,
+            "w" => secs(604_800)?,
+            "M" => secs(2_592_000)?,
+            "y" => secs(31_536_000)?,
+            _ => return None,
+        })?;
+        rest = rest[unit.len()..].trim_start();
+    }
+    Some(Some(total))
 }
 
 /// A time as nginx, HAProxy and Caddy write it: `10s`, `500ms`, `1m`, `1h`, `1d`, or a bare
@@ -306,16 +386,20 @@ pub fn preset(m: Mode) -> Tuning {
             // Little unsent data in the kernel: a tunnel's interactive packets (a call, a game,
             // ssh) are not stuck behind a download on the same connection.
             t.tcp_notsent_lowat = 16 << 10;
-            // xhttp opens a stream per upload chunk and gRPC many at once: room for them, and
-            // windows big enough that one stream fills a long line on its own.
+            // xhttp opens a stream per upload chunk and gRPC many at once: room for them. A
+            // window is memory a client may fill when Xray reads slower than it sends (8/64 MB windows
+            // held ~320 MB after the uploads of 8 tunnels); 2 MB a stream is an
+            // upload of 160 Mbit/s at 100 ms, twice Caddy's.
             t.h2_max_streams = 1000;
-            t.h2_stream_window = 8 << 20;
-            t.h2_connection_window = 64 << 20;
+            t.h2_stream_window = 2 << 20;
+            t.h2_connection_window = 16 << 20;
             // No pings: Caddy sends none, and a ping is one more thing that sets a server apart.
             t.h2_keepalive = None;
             // Xray reads each connection on one goroutine: more connections, more of its cores.
             t.upstream_h2_streams = 32;
-            t.upstream_h2_stream_window = 8 << 20;
+            // Xray is on this machine: 1 MB a stream keeps its line full, and a client that reads
+            // slower than Xray sends holds no more than that.
+            t.upstream_h2_stream_window = 1 << 20;
             // Phones reconnect all the time: resumed sessions spare them a full handshake.
             t.tls_session_cache = 1 << 20;
             // A name no site has: Caddy's alert, as a real Caddy would.
@@ -492,6 +576,8 @@ fn apply(text: &str, mut t: Tuning) -> Result<Tuning, String> {
             "max_header_size" => t.max_header_size = sz()?,
             "tls_handshake_timeout" => t.tls_handshake_timeout = dur("a time (10s)")?,
             "header_read_timeout" => t.header_read_timeout = dur("a time (30s)")?,
+            // 0: nginx's keep-alive off, closed once no request is open.
+            "idle_timeout" => t.idle_timeout = opt_dur()?.unwrap_or(Duration::ZERO),
             "proxy_protocol_timeout" => t.proxy_protocol_timeout = dur("a time (5s)")?,
             "upstream_connect_timeout" => t.upstream_connect_timeout = dur("a time (10s)")?,
             "upstream_idle_timeout" => t.upstream_idle_timeout = dur("a time (60s)")?,
@@ -526,6 +612,20 @@ fn apply(text: &str, mut t: Tuning) -> Result<Tuning, String> {
                     _ => return Err(bad(format!("{k} {v}: refuse or first_site"))),
                 }
             }
+            "tls_groups" => {
+                let mut gs = Vec::new();
+                for w in v.split(|c: char| c.is_whitespace() || c == ',' || c == ':').filter(|w| !w.is_empty()) {
+                    let g = Group::from(w).ok_or_else(|| bad(format!("{k} {w}: x25519mlkem768, x25519, secp256r1 or secp384r1")))?;
+                    if gs.contains(&g) {
+                        return Err(bad(format!("{k}: {w} twice")));
+                    }
+                    gs.push(g);
+                }
+                if gs.is_empty() {
+                    return Err(bad(format!("{k}: a group at least")));
+                }
+                t.tls_groups = gs;
+            }
             "compress" => t.compress = flag()?,
             "zstd_level" => t.zstd_level = need(v.parse().ok().filter(|x: &i32| (1..=22).contains(x)), &bad, k, v, "1 to 22")?,
             "gzip_level" => t.gzip_level = need(v.parse().ok().filter(|x: &u32| (1..=9).contains(x)), &bad, k, v, "1 to 9")?,
@@ -542,6 +642,8 @@ fn apply(text: &str, mut t: Tuning) -> Result<Tuning, String> {
             }
             "api_listen" => t.api_listen = if v == "off" { None } else { Some(v.to_string()) },
             "api_write" => t.api_write = flag()?,
+            "status_listen" => t.status_listen = if v == "off" { None } else { Some(v.to_string()) },
+            "stop_grace" => t.stop_grace = opt_dur()?.unwrap_or(Duration::ZERO),
             "log_same_error_every" => t.log_same_error_every = opt_dur()?.unwrap_or(Duration::ZERO),
             _ => return Err(bad(format!("unknown setting {k}"))),
         }
@@ -656,6 +758,7 @@ pub fn values(t: &Tuning) -> Vec<(&'static str, String)> {
         ("max_header_size", show_size(t.max_header_size)),
         ("tls_handshake_timeout", show_time(Some(t.tls_handshake_timeout))),
         ("header_read_timeout", show_time(Some(t.header_read_timeout))),
+        ("idle_timeout", if t.idle_timeout.is_zero() { "0".into() } else { show_time(Some(t.idle_timeout)) }),
         ("proxy_protocol_timeout", show_time(Some(t.proxy_protocol_timeout))),
         ("upstream_connect_timeout", show_time(Some(t.upstream_connect_timeout))),
         ("upstream_idle_timeout", show_time(Some(t.upstream_idle_timeout))),
@@ -678,6 +781,7 @@ pub fn values(t: &Tuning) -> Vec<(&'static str, String)> {
         ("tls_tickets", on(t.tls_tickets)),
         ("tls_min_version", if t.tls_min_version == 13 { "1.3" } else { "1.2" }.into()),
         ("tls_unknown_name", match t.tls_unknown_name { UnknownName::Refuse => "refuse", UnknownName::FirstSite => "first_site" }.into()),
+        ("tls_groups", t.tls_groups.iter().map(|g| g.name()).collect::<Vec<_>>().join(" ")),
         ("compress", on(t.compress)),
         ("zstd_level", t.zstd_level.to_string()),
         ("gzip_level", t.gzip_level.to_string()),
@@ -688,6 +792,8 @@ pub fn values(t: &Tuning) -> Vec<(&'static str, String)> {
         ("log_same_error_every", show_time(Some(t.log_same_error_every))),
         ("api_listen", t.api_listen.clone().unwrap_or_else(|| "off".into())),
         ("api_write", on(t.api_write)),
+        ("status_listen", t.status_listen.clone().unwrap_or_else(|| "off".into())),
+        ("stop_grace", if t.stop_grace.is_zero() { "0".into() } else { show_time(Some(t.stop_grace)) }),
     ]
 }
 
@@ -742,7 +848,7 @@ mod tests {
         assert_eq!(t.mode_of("x.y.shop.com"), Mode::Node);
         assert_eq!(t.mode_of("api.a.com"), Mode::Balancer);
         // Each mode its own values; the file's line goes to all of them.
-        assert_eq!((t.h2_stream_window, t.of(Mode::Site).h2_stream_window), (8 << 20, 1 << 20));
+        assert_eq!((t.h2_stream_window, t.of(Mode::Site).h2_stream_window), (2 << 20, 1 << 20));
         assert!(!t.of(Mode::Balancer).compress);
         assert_eq!(t.h2_max_streams, 300);
         assert_eq!(t.of(Mode::Site).h2_max_streams, 300);
@@ -763,6 +869,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_times_as_nginx_writes_them() {
+        let t = parse("header_read_timeout 30\ntls_handshake_timeout 1m30s\nupstream_idle_timeout 1h 30m\ntcp_keepalive 2M\nsni_peek_timeout 500ms\n").unwrap();
+        assert_eq!(t.header_read_timeout, Duration::from_secs(30));
+        assert_eq!(t.tls_handshake_timeout, Duration::from_secs(90));
+        assert_eq!(t.upstream_idle_timeout, Duration::from_secs(5400));
+        assert_eq!(t.tcp_keepalive, Some(Duration::from_secs(60 * 86_400)));
+        assert_eq!(t.sni_peek_timeout, Duration::from_millis(500));
+        assert_eq!(duration("5m"), Some(Some(Duration::from_secs(300))));
+        assert_eq!(duration("0"), Some(None));
+        assert_eq!(time("1m30s", false), Some(Duration::from_secs(90)));
+        for bad in ["5x", "s", "1.5s", "m30", "30 s s", ""] {
+            assert_eq!(duration(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn reads_values() {
         let t = parse("format argentum\nworkers 4\nh2_stream_window 8m\nupstream_idle_timeout 2m\ntcp_keepalive off\nlog_level info\nhttps_port 8443\n").unwrap();
         assert_eq!(t.format, vec![Format::Argentum]);
@@ -772,7 +894,13 @@ mod tests {
         assert_eq!(t.tcp_keepalive, None);
         assert_eq!(t.log_level, LogLevel::Info);
         assert_eq!(t.https_port, Some(8443));
-        for bad in ["format squid", "mode squid", "workers many", "h2_max_frame 1k", "zstd_level 30", "nope 1", "workers"] {
+        let t = parse("tls_groups x25519 secp256r1 secp384r1 x25519mlkem768\nstop_grace 10s\nstatus_listen unix:/run/argentum/status.sock\n").unwrap();
+        assert_eq!(t.tls_groups, vec![Group::X25519, Group::Secp256r1, Group::Secp384r1, Group::X25519Mlkem768]);
+        assert_eq!(t.stop_grace, Duration::from_secs(10));
+        assert_eq!(t.status_listen.as_deref(), Some("unix:/run/argentum/status.sock"));
+        assert_eq!(Tuning::default().tls_groups, Group::DEFAULT.to_vec());
+        assert!(Tuning::default().stop_grace.is_zero());
+        for bad in ["format squid", "mode squid", "workers many", "h2_max_frame 1k", "zstd_level 30", "nope 1", "workers", "tls_groups x448", "tls_groups x25519 x25519", "stop_grace soon"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

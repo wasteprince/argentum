@@ -10,10 +10,46 @@ use tokio::net::TcpStream;
 
 /// What the hello says.
 pub enum Hello {
-    /// The name asked for (lower case), or none.
-    Name(Option<String>),
+    /// The name asked for (lower case), or none; the key exchange groups.
+    Name(Option<String>, Groups),
     /// Not a hello this can read whole (no TLS, split over records): left to rustls.
     Unknown,
+}
+
+/// The key exchange groups of a hello: those it can do (supported_groups), and those it sent a
+/// key share of (none: no key_share at all, a client of TLS 1.2 alone); and whether it puts
+/// AES-GCM first, as Go reads it (the order of cipher suites a Go server takes).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Groups {
+    pub offered: Vec<u16>,
+    pub shares: Option<Vec<u16>>,
+    pub aes: bool,
+}
+
+/// Go's isAESGCMPreferred (crypto/tls): the first of the client's cipher suites that Go knows is
+/// AES-GCM (hardware for it taken as there).
+fn aes_first(suites: &[u16]) -> bool {
+    // Go's cipherSuites and cipherSuitesTLS13.
+    const KNOWN: [u16; 25] = [
+        0xcca8, 0xcca9, 0xc02f, 0xc02b, 0xc030, 0xc02c, 0xc027, 0xc013, 0xc023, 0xc009, 0xc014, 0xc00a, 0x009c, 0x009d, 0x003c, 0x002f, 0x0035, 0xc012, 0x000a, 0x0005, 0xc011, 0xc007, 0x1301, 0x1302, 0x1303,
+    ];
+    // Its aesgcmCiphers.
+    const AES_GCM: [u16; 6] = [0xc02f, 0xc030, 0xc02b, 0xc02c, 0x1301, 0x1302];
+    suites.iter().find(|s| KNOWN.contains(s)).is_some_and(|s| AES_GCM.contains(s))
+}
+
+impl Groups {
+    /// The group a connection gets: the first of the server's order the client sent a share of,
+    /// else the first it can do (one more round trip, HelloRetryRequest); a client of TLS 1.2
+    /// alone, the first that is not a hybrid. None: the hello named none of the server's.
+    pub fn choose(&self, order: &[crate::tuning::Group]) -> Option<crate::tuning::Group> {
+        let id = |g: &crate::tuning::Group| u16::from(g.kx().name());
+        let offered = |g: &&crate::tuning::Group| self.offered.contains(&id(g));
+        match &self.shares {
+            Some(shares) => order.iter().filter(offered).find(|g| shares.contains(&id(g))).or_else(|| order.iter().find(offered)).copied(),
+            None => order.iter().filter(offered).find(|g| !matches!(g, crate::tuning::Group::X25519Mlkem768)).copied(),
+        }
+    }
 }
 
 pub async fn peek(s: &TcpStream, wait: Duration) -> io::Result<Hello> {
@@ -53,40 +89,60 @@ pub fn parse(rec: &[u8]) -> Hello {
         return Hello::Unknown; // the hello goes on in another record
     }
     let mut h = Reader(&r.0[..len]);
-    let ok = (|| {
+    let suites = (|| {
         h.skip(2 + 32)?; // version, random
         let sid = h.u8()? as usize;
         h.skip(sid)?;
         let cs = h.u16()? as usize;
-        h.skip(cs)?;
+        let mut cs = Reader(h.take(cs)?);
+        let suites: Vec<u16> = std::iter::from_fn(|| cs.u16()).collect();
         let comp = h.u8()? as usize;
         h.skip(comp)?;
-        Some(())
+        Some(suites)
     })();
-    if ok.is_none() {
-        return Hello::Unknown;
-    }
-    let Some(ext_len) = h.u16() else { return Hello::Name(None) };
+    let Some(suites) = suites else { return Hello::Unknown };
+    let mut groups = Groups { aes: aes_first(&suites), ..Groups::default() };
+    let Some(ext_len) = h.u16() else { return Hello::Name(None, groups) };
     let Some(mut ext) = h.take(ext_len as usize).map(Reader) else { return Hello::Unknown };
+    let mut found = None;
     while let (Some(t), Some(l)) = (ext.u16(), ext.u16()) {
         let Some(body) = ext.take(l as usize) else { return Hello::Unknown };
-        if t != 0 {
-            continue;
-        }
         let mut b = Reader(body);
-        let _list = b.u16();
-        while let (Some(kind), Some(nl)) = (b.u8(), b.u16()) {
-            let Some(name) = b.take(nl as usize) else { break };
-            if kind == 0 {
-                return match std::str::from_utf8(name) {
-                    Ok(n) => Hello::Name(Some(n.to_ascii_lowercase())),
-                    Err(_) => Hello::Name(None),
-                };
+        match t {
+            // server_name
+            0 => {
+                let _list = b.u16();
+                while let (Some(kind), Some(nl)) = (b.u8(), b.u16()) {
+                    let Some(name) = b.take(nl as usize) else { break };
+                    if kind == 0 {
+                        found = std::str::from_utf8(name).ok().map(|n| n.to_ascii_lowercase());
+                        break;
+                    }
+                }
             }
+            // supported_groups
+            10 => {
+                let n = b.u16().unwrap_or(0) as usize / 2;
+                groups.offered = (0..n).map_while(|_| b.u16()).collect();
+            }
+            // key_share: the groups, their keys skipped
+            51 => {
+                let mut shares = Vec::new();
+                if let Some(list) = b.u16().and_then(|n| b.take(n as usize)) {
+                    let mut l = Reader(list);
+                    while let (Some(g), Some(kl)) = (l.u16(), l.u16()) {
+                        if l.skip(kl as usize).is_none() {
+                            break;
+                        }
+                        shares.push(g);
+                    }
+                }
+                groups.shares = Some(shares);
+            }
+            _ => {}
         }
-        return Hello::Name(None);
     }
-    Hello::Name(None)
+    Hello::Name(found, groups)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -138,13 +194,51 @@ mod tests {
     }
 
     #[test]
+    fn reads_aes_first_as_go_does() {
+        // OpenSSL's TLS 1.3 order: AES-256-GCM first.
+        assert!(aes_first(&[0x1302, 0x1303, 0x1301]));
+        assert!(!aes_first(&[0x1303, 0x1301, 0x1302]));
+        // GREASE and suites Go does not know are passed over.
+        assert!(aes_first(&[0x0a0a, 0x00ff, 0x1301, 0x1303]));
+        // A suite Go knows that is not AES-GCM decides too (RSA key exchange's GCM).
+        assert!(!aes_first(&[0x009c, 0x1301]));
+        assert!(!aes_first(&[]));
+    }
+
+    #[test]
+    fn chooses_a_group_with_a_share() {
+        use crate::tuning::Group;
+        let (pq, x, p256, p384) = (0x11ec, 0x001d, 0x0017, 0x0018);
+        let g = |offered: &[u16], shares: Option<&[u16]>| Groups { offered: offered.to_vec(), shares: shares.map(|s| s.to_vec()), aes: false };
+        let d = Group::DEFAULT;
+        // openssl s_client -groups X25519:P-256:P-384: X25519, no HelloRetryRequest for P-384.
+        assert_eq!(g(&[x, p256, p384], Some(&[x])).choose(&d), Some(Group::X25519));
+        // A share of P-256 alone: P-256 at once, though X25519 comes first in the server's order.
+        assert_eq!(g(&[x, p256, p384], Some(&[p256])).choose(&d), Some(Group::Secp256r1));
+        // Chrome's: the hybrid.
+        assert_eq!(g(&[pq, x, p256, p384], Some(&[pq, x])).choose(&d), Some(Group::X25519Mlkem768));
+        // No share the server takes: the first it can do, one more round trip.
+        assert_eq!(g(&[p384, p256], Some(&[])).choose(&d), Some(Group::Secp256r1));
+        // The server's order where several have a share.
+        assert_eq!(g(&[pq, x], Some(&[pq, x])).choose(&[Group::X25519, Group::X25519Mlkem768]), Some(Group::X25519));
+        // TLS 1.2 alone: no hybrid.
+        assert_eq!(g(&[pq, x, p256], None).choose(&d), Some(Group::X25519));
+        assert_eq!(g(&[0x001e], Some(&[0x001e])).choose(&d), None);
+    }
+
+    #[test]
     fn reads_the_name() {
         let h = hello(Some("Www.Example.COM"));
         let len = u16::from_be_bytes([h[3], h[4]]) as usize;
-        assert!(matches!(parse(&h[5..5 + len]), Hello::Name(Some(n)) if n == "www.example.com"));
+        let Hello::Name(Some(n), g) = parse(&h[5..5 + len]) else { panic!("no name") };
+        assert_eq!(n, "www.example.com");
+        // rustls's own: X25519MLKEM768, P-384, X25519, P-256 (its order), a share of the hybrid
+        // and of the next.
+        assert_eq!(g.offered, vec![0x11ec, 0x0018, 0x001d, 0x0017]);
+        assert_eq!(g.shares, Some(vec![0x11ec, 0x0018]));
         let h = hello(None);
         let len = u16::from_be_bytes([h[3], h[4]]) as usize;
-        assert!(matches!(parse(&h[5..5 + len]), Hello::Name(None)));
+        assert!(matches!(parse(&h[5..5 + len]), Hello::Name(None, _)));
         assert!(matches!(parse(&[1, 0, 0, 200, 3, 3]), Hello::Unknown));
     }
 }

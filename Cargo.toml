@@ -37,17 +37,24 @@ bcrypt = "0.17"
 sha-crypt = "0.5"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = "0.0.8"
-h3-quinn = "0.0.10"
+# The types quinn's crypto traits name (src/h3.rs chooses a group before rustls does).
+quinn-proto = { version = "0.11", default-features = false }
 instant-acme = "0.8"
 rcgen = "0.13"
 x509-parser = "0.17"
 
 [dev-dependencies]
+h3-quinn = "0.0.10"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [[example]]
 name = "bench"
+
+# rustls 0.23.49 with one change in src/msgs/deframer/buffers.rs (CHANGES.md says
+# what): its reads of a TLS stream move no bytes at each record and read a record's rest at once.
+[patch.crates-io]
+rustls = { path = "vendor/rustls" }
 
 [profile.release]
 opt-level = 3
