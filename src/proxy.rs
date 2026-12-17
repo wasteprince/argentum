@@ -1638,7 +1638,7 @@ async fn tunnel(lease: crate::balance::Lease, slots: Vec<crate::limits::ConnSlot
         let (Ok(a), Ok(b)) = (client_side.await, up_side.await) else { return };
         let mut a = TokioIo::new(a);
         let mut b = TokioIo::new(b);
-        let _ = crate::body::pipe(&mut a, &mut b, tunnel_buffer).await;
+        let _ = crate::body::pipe(&mut a, &mut b, tunnel_buffer, crate::body::LINGER).await;
     });
     // The 101: the upstream's headers, the proxy's own name, no Via.
     let mut r = resp.map(|_| empty());
