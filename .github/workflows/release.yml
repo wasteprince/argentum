@@ -15,16 +15,23 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1-alpine
     steps:
       - uses: actions/checkout@v4
-      - run: apk add --no-cache musl-dev gcc g++ make cmake perl tar
-      - run: cargo build --release --bin argentum
+      - name: The tag is the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      # In Alpine for a static musl binary. Not as the job's container: GitHub's actions do not
+      # run in Alpine containers on arm64.
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -c '
+            apk add --no-cache musl-dev gcc g++ make cmake perl &&
+            cargo build --release --locked --bin argentum'
+          target/release/argentum version
       - name: Pack
         run: |
           mkdir pkg
-          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md README.en.md INSTALL.md LICENSE pkg/
-          tar -czf argentum-linux-${{ matrix.arch }}.tar.gz -C pkg .
+          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md README.en.md INSTALL.md CHANGES.md LICENSE pkg/
+          tar -czf argentum-linux-${{ matrix.arch }}.tar.gz --owner=0 --group=0 -C pkg .
       - uses: actions/upload-artifact@v4
         with:
           name: argentum-linux-${{ matrix.arch }}
@@ -33,20 +40,31 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       - run: sha256sum argentum-linux-*.tar.gz > SHA256SUMS
+      - name: The version's part of CHANGES.md
+        run: awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v);next} on' CHANGES.md > notes.md
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             argentum-linux-*.tar.gz
             SHA256SUMS
-          generate_release_notes: true
+          body_path: notes.md
   image:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: |
+          mkdir -p bin/amd64 bin/arm64
+          tar -xzf argentum-linux-x86_64.tar.gz -C bin/amd64 ./argentum
+          tar -xzf argentum-linux-aarch64.tar.gz -C bin/arm64 ./argentum
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -58,6 +76,8 @@ jobs:
         run: echo "repo=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
+          context: .
+          file: deploy/Dockerfile.release
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |

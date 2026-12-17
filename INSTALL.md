@@ -44,8 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/wasteprince/argentum/main/install.s
 argentum validate && systemctl enable --now argentum
 ```
 
-Конкретная версия: `ARGENTUM_VERSION=v0.1.0` перед `sh`
-(`curl … | sudo ARGENTUM_VERSION=v0.1.0 sh`).
+Конкретная версия: `ARGENTUM_VERSION=v0.2.0` перед `sh`
+(`curl … | sudo ARGENTUM_VERSION=v0.2.0 sh`).
 
 ## 3. Вручную из релиза
 

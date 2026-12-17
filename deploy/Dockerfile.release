@@ -1,0 +1,10 @@
+# The release's image, from the binaries the release workflow has built (bin/amd64, bin/arm64).
+# To build from the sources: the Dockerfile at the top.
+FROM alpine:3.22
+ARG TARGETARCH
+RUN apk add --no-cache ca-certificates && mkdir -p /etc/argentum /data /config
+COPY bin/${TARGETARCH}/argentum /usr/bin/argentum
+COPY settings.conf /etc/argentum/settings.conf
+EXPOSE 80 443
+VOLUME /data
+CMD ["argentum", "run"]

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Установка Argentum на Linux (x86_64, aarch64) с systemd:
 #   curl -fsSL https://raw.githubusercontent.com/wasteprince/argentum/main/install.sh | sudo sh
-# Версия: ARGENTUM_VERSION=v0.1.0 (по умолчанию — последний релиз).
+# Версия: ARGENTUM_VERSION=v0.2.0 (по умолчанию — последний релиз).
 # Повторный запуск обновляет бинарник; конфиги не трогаются.
 set -eu
 REPO=${ARGENTUM_REPO:-wasteprince/argentum}
