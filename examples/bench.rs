@@ -1,4 +1,5 @@
-//! A bench of a TLS reverse proxy (Argentum or Caddy) in front of an Xray-like upstream.
+//! A bench of a TLS reverse proxy (Argentum, Caddy or nginx: bench/run.sh runs all three) in
+//! front of an Xray-like upstream.
 //!
 //!   bench sink --port 18080                  an h2c upstream: GET /dl/<bytes> sends that many bytes,
 //!                                            POST echoes nothing back but counts

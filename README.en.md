@@ -47,8 +47,8 @@ XHTTP, gRPC and WebSocket to Xray unbuffered; HTTP/3 with BBR; a `node` mode for
 </td>
 <td width="33%" valign="top">
 
-**⚡ Fast and light**<br>
-Faster than Caddy on streams and handshakes, with a small fraction of its memory. A worker per
+**⚡ Fast**<br>
+On the same CPUs, 1.5 to 2 times the streams and handshakes of nginx and Caddy. A worker per
 core.
 
 </td>
@@ -190,27 +190,34 @@ Only errors are logged.
 
 ## Performance
 
-6 cores, 2 CPUs allotted to each proxy, identical configuration and upstream.
+Argentum 0.2.1, Caddy 2.11.9 and nginx 1.31.11 in front of the same upstream, each in Docker on
+the same two CPUs (AMD EPYC, an 8 vCPU virtual machine), with its own defaults and the least
+config: TLS 1.3 and HTTP/2 on 9443, an h2c upstream. The median of 5 runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/bench-dark.en.svg">
-  <img src=".github/assets/bench-light.en.svg" alt="Argentum and Caddy 2.11: throughput, handshakes, CPU, memory" width="100%">
+  <img src=".github/assets/bench-light.en.svg" alt="Argentum, Caddy and nginx: throughput, handshakes, CPU, memory" width="100%">
 </picture>
 
 <details>
 <summary>The numbers</summary>
 
-| | Caddy 2.11 | Argentum |
-|---|---:|---:|
-| 4 GB over 200 HTTP/2 streams | 2470 Mbit/s | 3236 Mbit/s |
-| CPU for the transfer | 21.6 s | 13.6 s |
-| New TLS connections | 1346/s | 1873/s |
-| CPU per handshake | ~10 ms | ~5.7 ms |
-| Memory | 760–860 MB | 27–30 MB |
+| | nginx 1.31 | Caddy 2.11 | Argentum 0.2.1 |
+|---|---:|---:|---:|
+| 4 GB over 200 HTTP/2 streams | 8750 Mbit/s | 6826 Mbit/s | **13678 Mbit/s** |
+| CPU for the 4 GB | 6.6 s | 8.3 s | **3.7 s** |
+| New TLS connections | 3919/s | 3091/s | **6444/s** |
+| CPU per connection (handshake and a request) | 0.50 ms | 0.61 ms | **0.27 ms** |
+| Process memory under the streams, peak | **239 MB** | 982 MB | 288 MB |
+| All memory under the streams, socket buffers included | **344 MB** | 986 MB | **344 MB** |
+
+CPU and memory come from the container's cgroup. The memory under the streams is mostly data in
+flight: the HTTP/2 windows of the `node` mode (2 MB a stream).
 
 </details>
 
-Benchmark: `cargo run --release --example bench -- sink|streams|handshakes`.
+To repeat it: `cargo build --release --example bench && bench/run.sh 5`; the configs of all three
+are in [bench/run.sh](bench/run.sh).
 
 ## Commands
 
