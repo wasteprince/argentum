@@ -59,6 +59,7 @@ pub async fn peek(s: &TcpStream, wait: Duration) -> io::Result<Hello> {
 async fn peek_inner(s: &TcpStream) -> io::Result<Hello> {
     let mut buf = vec![0u8; 5 + 16384];
     let mut last = 0;
+    let mut nap = Duration::from_millis(2);
     loop {
         let n = s.peek(&mut buf).await?;
         if n == 0 {
@@ -73,8 +74,12 @@ async fn peek_inner(s: &TcpStream) -> io::Result<Hello> {
                 return Ok(parse(&buf[5..5 + len]));
             }
         }
+        // The rest of the hello waits: 2 ms, then longer while nothing comes (as proxyproto).
         if n == last {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::sleep(nap).await;
+            nap = (nap * 2).min(Duration::from_millis(100));
+        } else {
+            nap = Duration::from_millis(2);
         }
         last = n;
     }

@@ -150,8 +150,15 @@ pub fn ttl(rule: &Rule, status: u16, h: &HeaderMap) -> Option<u64> {
     if !ignored("Set-Cookie") && h.contains_key(http::header::SET_COOKIE) {
         return None;
     }
-    if !ignored("Vary") && h.get(http::header::VARY).is_some_and(|v| v.as_bytes().contains(&b'*')) {
-        return None;
+    // An answer that varies by a request header is one of several under one key: kept, it would
+    // go to clients it was not made for (another's Cookie, Authorization, language). Only one
+    // that varies by encoding and is not encoded is the same for all.
+    if !ignored("Vary") {
+        let encoded = h.contains_key(http::header::CONTENT_ENCODING);
+        let other = h.get_all(http::header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim).filter(|n| !n.is_empty()).any(|n| encoded || !n.eq_ignore_ascii_case("accept-encoding"));
+        if other {
+            return None;
+        }
     }
     if !ignored("X-Accel-Expires") {
         if let Some(v) = h.get("x-accel-expires").and_then(|v| v.to_str().ok()) {

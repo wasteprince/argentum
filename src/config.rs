@@ -723,3 +723,52 @@ impl MatchSet {
     }
 }
 
+
+/// Whether a peer may speak for its clients (X-Forwarded-For, client-ip-header): one of
+/// `trust`'s networks.
+pub fn trusts(nets: &[Net], ip: std::net::IpAddr) -> bool {
+    let ip = canon(ip);
+    nets.iter().any(|n| n.contains(ip))
+}
+
+/// The client's address in a chain of them (X-Forwarded-For): from the right, the first that is
+/// not a trusted proxy — the left ones are whatever the client wrote (nginx's real_ip_recursive).
+pub fn real_ip(chain: &str, nets: &[Net]) -> Option<std::net::IpAddr> {
+    let ips: Vec<std::net::IpAddr> = chain.split(',').filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok()).map(canon).collect();
+    ips.iter().rev().find(|ip| !ip.is_loopback() && !trusts(nets, **ip)).or(ips.first()).copied()
+}
+
+/// What a config allows that is likely not meant: said by `validate` and at start, not refused.
+pub fn warnings(cfg: &Config) -> Vec<String> {
+    let mut w = Vec::new();
+    if cfg.front.proxy_protocol.as_ref().is_some_and(|n| n.is_empty()) {
+        w.push("proxy-protocol без списка сетей: заголовку PROXY верят от любого адреса, кто достучится до порта, тот назовёт любой адрес клиента (proxy-protocol 10.0.0.0/8)".to_string());
+    }
+    if cfg.front.trusted.is_empty() && (!cfg.front.client_ip_headers.is_empty()) {
+        w.push("client-ip-header без trust: заголовок не читается ни от кого (trust <сети балансировщика>)".to_string());
+    }
+    for s in &cfg.sites {
+        if s.client_from.is_some() && cfg.front.trusted.is_empty() {
+            w.push(format!("{}: client-ip-from верит заголовку только с loopback и сетей trust", s.hosts.first().map(String::as_str).unwrap_or("_")));
+        }
+    }
+    w
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    #[test]
+    fn the_client_is_the_first_untrusted_from_the_right() {
+        let nets = vec![Net::parse("10.0.0.0/8").unwrap()];
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // What the client wrote on the left is not believed.
+        assert_eq!(real_ip("10.6.6.6, 203.0.113.7", &nets), Some(ip("203.0.113.7")));
+        assert_eq!(real_ip("1.1.1.1, 203.0.113.7, 10.0.0.2", &nets), Some(ip("203.0.113.7")));
+        assert_eq!(real_ip("203.0.113.7", &nets), Some(ip("203.0.113.7")));
+        assert_eq!(real_ip("10.0.0.3, 127.0.0.1", &nets), Some(ip("10.0.0.3")));
+        assert_eq!(real_ip("junk", &nets), None);
+        assert!(!trusts(&nets, ip("127.0.0.1")) && trusts(&nets, ip("10.1.2.3")) && !trusts(&nets, ip("8.8.8.8")));
+    }
+}

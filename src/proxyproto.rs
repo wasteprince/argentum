@@ -32,6 +32,9 @@ pub async fn read_header(s: &mut TcpStream, wait: Duration) -> io::Result<Header
 async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
     // Enough of the start to tell: "PROXY" (v1), the v2 signature, or a TLS record (no header).
     let mut head = [0u8; 12];
+    // A part of a header waits for the rest: 2 ms, then longer, so that a client that sends a
+    // few bytes and stops costs no more than a sleeping one until the timeout.
+    let mut nap = Duration::from_millis(2);
     loop {
         let n = s.peek(&mut head).await?;
         if n == 0 {
@@ -52,7 +55,8 @@ async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
             return read_v2(s).await;
         }
         // A part of a header: wait for the rest.
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(nap).await;
+        nap = (nap * 2).min(Duration::from_millis(100));
     }
 }
 

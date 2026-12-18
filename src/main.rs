@@ -37,6 +37,7 @@ mod sockets;
 mod tuning;
 mod tls;
 mod upstream;
+mod uri;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,7 +182,12 @@ fn main() {
         "settings" => print!("{}", settings()),
         "modes" => print!("{}", modes()),
         "validate" => match load(&a) {
-            Ok((cfg, _)) => println!("Valid configuration: {} sites, {} passed-on sockets ({})", cfg.sites.len(), cfg.streams.len(), names(&a)),
+            Ok((cfg, _)) => {
+                for w in config::warnings(&cfg) {
+                    eprintln!("Warning: {w}");
+                }
+                println!("Valid configuration: {} sites, {} passed-on sockets ({})", cfg.sites.len(), cfg.streams.len(), names(&a))
+            }
             Err(e) => {
                 eprintln!("Error: {e}");
                 std::process::exit(1);

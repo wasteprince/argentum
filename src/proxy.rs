@@ -189,6 +189,9 @@ pub struct Conn {
     pub local: SocketAddr,
     /// The peer was a proxy whose headers name the client.
     pub trusted: bool,
+    /// The connection itself (not what a PROXY header says) came from this machine: a local
+    /// hop, believed for `client-ip-from`.
+    pub local_peer: bool,
     pub sni: Option<String>,
     /// The client's certificate, on a site that asks for one.
     pub client_cert: Option<Arc<crate::tls::ClientCert>>,
@@ -244,7 +247,7 @@ fn client_ip<B>(req: &Request<B>, c: &Conn, cfg: &Config) -> IpAddr {
     if c.trusted {
         for name in &cfg.front.client_ip_headers {
             if let Some(v) = req.headers().get(name.as_str()).and_then(|v| v.to_str().ok()) {
-                if let Some(ip) = v.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+                if let Some(ip) = crate::config::real_ip(v, &cfg.front.trusted) {
                     return ip;
                 }
             }
@@ -585,6 +588,11 @@ pub async fn handle<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<C
     CURRENT.fetch_add(1, Ordering::Relaxed);
     let _current = Current;
     let compiled = state.load_full();
+    // Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400).
+    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        crate::log::error("request", &format!("{}: client sent duplicate host header", c.peer.ip()));
+        return Ok(own(StatusCode::BAD_REQUEST));
+    }
     let host = host_of(&req, &c);
     let Some(site) = compiled.site(&host) else {
         return Ok(own(if nginx() { StatusCode::NOT_FOUND } else { StatusCode::OK }));
@@ -663,6 +671,21 @@ async fn limit(px: &Proxy, env: &mut crate::script::Env<'_>, ip: IpAddr, slots: 
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req: Request<B>, https: bool, host: String, slots: &mut Vec<crate::limits::ConnSlot>) -> Result<Response<Body>, BoxError> {
+    // A site that asks for client certificates answers only on a connection whose handshake was
+    // its own (its name in SNI): else a client could shake hands as another site of the port,
+    // where no certificate is asked, and name this one in Host (or :authority, or over HTTP/3 or
+    // plain HTTP, where none is asked either). 421, as nginx and Caddy: the client reconnects.
+    if site.client_auth.is_some() {
+        let m = crate::tls::MTLS.load();
+        let same = match (m.get(Some(&host)), m.get(c.sni.as_deref())) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            _ => false,
+        };
+        if !same || c.client_cert.is_none() {
+            crate::log::error("client certificate", &format!("{}: host \"{host}\" asked on a connection for \"{}\"", c.peer.ip(), c.sni.as_deref().unwrap_or("")));
+            return Ok(own(StatusCode::MISDIRECTED_REQUEST));
+        }
+    }
     // ssl_verify_client on: no certificate, or one that failed its check: nginx's 400.
     if let Some(cc) = c.client_cert.as_deref().filter(|cc| cc.mode == Some(crate::config::ClientMode::Required) && cc.verify != "SUCCESS") {
         let what = if cc.verify == "NONE" { "No required SSL certificate was sent" } else { "The SSL certificate error" };
@@ -673,8 +696,10 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         return Ok(r);
     }
     let mut client = SocketAddr::new(client_ip(&req, c, &compiled.cfg), c.peer.port());
-    if let Some(h) = &site.client_from {
-        if let Some(ip) = req.headers().get(h.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).and_then(|v| v.trim().parse::<IpAddr>().ok()) {
+    // client-ip-from: believed from a trusted peer only (`trust`, or this machine), else anyone
+    // could name any address and step around allow/deny, geo and the limits.
+    if let Some(h) = site.client_from.as_ref().filter(|_| c.trusted || c.local_peer) {
+        if let Some(ip) = req.headers().get(h.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| crate::config::real_ip(v, &compiled.cfg.front.trusted)) {
             client = SocketAddr::new(canon(ip), client.port());
         }
     }
@@ -687,6 +712,12 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
     let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     let path0 = req.uri().path().to_string();
     let args0 = req.uri().query().map(str::to_string);
+    // The path nginx would match locations with (%XX decoded, `//`, `.`, `..` resolved): routes,
+    // $uri, files and access rules see this one, so they cannot be stepped around.
+    let Some(norm0) = crate::uri::normalize(&path0) else {
+        crate::log::error("uri", &format!("client sent invalid request path: \"{path0}\""));
+        return Ok(own(StatusCode::BAD_REQUEST));
+    };
     let server_name = site.hosts.first().map(String::as_str).unwrap_or("");
 
     // nginx's part: the server's script, the location, its script, access, files, error pages.
@@ -705,7 +736,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         let defs = compiled.cfg.defs.clone();
         let method = req.method().clone();
         let headers = req.headers();
-        let mut env = crate::script::Env::new(&defs, &v, path0.clone(), args0.clone());
+        let mut env = crate::script::Env::new(&defs, &v, norm0.clone(), args0.clone());
         if let Some(re) = site.re_hosts.iter().find(|r| r.is_match(&host)) {
             if let Some(cap) = re.captures(&host) {
                 env.captures(re, &cap);
@@ -790,7 +821,12 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
             }
             if err.is_none() {
                 if let Some(a) = &px.auth {
-                    if !a.check(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())) {
+                    let v = a.check(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), ip).await;
+                    if v == crate::auth::Verdict::Throttled {
+                        crate::log::error("auth", &format!("too many failed logins, client: {ip}"));
+                        break Act::Answer(own(StatusCode::TOO_MANY_REQUESTS));
+                    }
+                    if v != crate::auth::Verdict::Good {
                         let mut r = own(StatusCode::UNAUTHORIZED);
                         if let Ok(h) = HeaderValue::from_str(&format!("Basic realm=\"{}\"", a.realm)) {
                             r.headers_mut().insert(header::WWW_AUTHENTICATE, h);
@@ -1083,7 +1119,9 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                     let v = env.render(t);
                     bypass |= !v.is_empty() && v != "0";
                 }
-                let mut no_cache = false;
+                // A request with a login gets an answer for that login: kept for nobody else
+                // (RFC 9111 3.5).
+                let mut no_cache = headers.contains_key(header::AUTHORIZATION);
                 for t in &rule.no_cache {
                     let v = env.render(t);
                     no_cache |= !v.is_empty() && v != "0";
@@ -1093,15 +1131,16 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
             set = proxy.set_headers.iter().map(|(k, t)| (k.to_ascii_lowercase(), env.render(&with_ph(t)))).collect();
             adds_vars = proxy.add_headers.iter().map(|(k, t)| (k.clone(), env.render(t))).collect();
             // The URI: a rewritten one goes whole; else the location's prefix swapped.
-            let changed = env.uri != path0 || env.args != args0;
+            let changed = env.uri != norm0 || env.args != args0;
             let args = env.args.as_deref().filter(|a| !a.is_empty()).map(|a| format!("?{a}")).unwrap_or_default();
             up_pq = match &proxy.rewrite {
                 Some((from, to)) if from.is_empty() && !changed => format!("{to}{args}"),
-                Some((from, to)) if !changed => match pq.strip_prefix(from.as_str()) {
-                    Some(rest) => format!("{to}{rest}"),
+                // A location's prefix swapped: on the normalized path, as nginx does.
+                Some((from, to)) if !changed => match env.uri.strip_prefix(from.as_str()) {
+                    Some(rest) => format!("{to}{}{args}", crate::uri::encode(rest)),
                     None => pq.clone(),
                 },
-                _ if changed => format!("{}{args}", env.uri),
+                _ if changed => format!("{}{args}", crate::uri::encode(&env.uri)),
                 _ => pq.clone(),
             };
         } else if let (Act::File(..) | Act::Listing(..), Some((px, _))) = (&act, found) {
@@ -1154,7 +1193,9 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         cache_status(&mut adds_vars, "");
         let headers = req.headers().clone();
         let body = req.into_body().map_err(Into::into).boxed();
-        let mut r = match crate::cgi::call(&g, std::mem::take(&mut gw_params), &headers, body, proxy.max_body).await {
+        // Held in memory whole: never more than max-body, or 16 MB with none set.
+        let cap = if proxy.max_body > 0 { proxy.max_body } else { crate::cgi::DEFAULT_MAX_BODY };
+        let mut r = match crate::cgi::call(&g, std::mem::take(&mut gw_params), &headers, body, cap).await {
             Ok(r) => r,
             Err(e) => {
                 crate::log::error("gateway", &e);
@@ -1218,6 +1259,10 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
     let client_side = if upgrade { Some(hyper::upgrade::on(&mut req)) } else { None };
 
     let (mut parts, body) = req.into_parts();
+    // max-body for every framing (chunked, HTTP/2, HTTP/3), not only a Content-Length: a body
+    // that goes past it ends the request, and the client gets 413.
+    let too_big = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let body = crate::body::limit(body.map_err(Into::into).boxed(), proxy.max_body, too_big.clone());
     // A request with no body can be sent again as it is (to the next server after a bad answer).
     let resend = if hyper::body::Body::is_end_stream(&body) { Some((parts.method.clone(), parts.headers.clone())) } else { None };
     strip_hop(&mut parts.headers, upgrade);
@@ -1263,7 +1308,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         }
     }
     let resend = resend.map(|(m, _)| (m, parts.headers.clone()));
-    let body = crate::body::coalesce(body.map_err(Into::into).boxed(), crate::body::COALESCE);
+    let body = crate::body::coalesce(body, crate::body::COALESCE);
     let mut out = Some(Request::from_parts(parts, body));
 
     let peers_n = group.peers.load().len() as u32;
@@ -1315,6 +1360,10 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         let mut resp = match sent {
             Ok(r) => r,
             Err(e) => {
+                if too_big.load(Ordering::Relaxed) || crate::body::too_large(e.err.as_ref()) {
+                    crate::log::error("body", &format!("client intended to send too large body: more than {} bytes", proxy.max_body));
+                    return Ok(own(StatusCode::PAYLOAD_TOO_LARGE));
+                }
                 lease.failed();
                 crate::log::error("upstream", &e.err.to_string());
                 // Never sent (no connection): to the next server, body and all.

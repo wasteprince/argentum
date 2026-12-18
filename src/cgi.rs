@@ -81,6 +81,11 @@ pub fn vars(g: &Gateway, mut params: Vec<(String, String)>, headers: &http::Head
     params.insert(0, ("CONTENT_LENGTH".into(), body_len.to_string()));
     if g.pass_headers {
         for (k, v) in headers {
+            // A name with `_` would read as one with `-` (X_Real_IP as X-Real-IP): a client
+            // could put its own value in front of the one the proxy sets. nginx drops them too.
+            if k.as_str().contains('_') {
+                continue;
+            }
             let name = format!("HTTP_{}", k.as_str().to_ascii_uppercase().replace('-', "_"));
             // Content-Type and -Length go as their own; a param named already wins.
             if matches!(name.as_str(), "HTTP_CONTENT_TYPE" | "HTTP_CONTENT_LENGTH" | "HTTP_PROXY") || params.iter().any(|(n, _)| *n == name) {
@@ -98,6 +103,12 @@ pub fn vars(g: &Gateway, mut params: Vec<(String, String)>, headers: &http::Head
     }
     params
 }
+
+/// What a gateway's request body may be with no max-body: it is held in memory whole.
+pub const DEFAULT_MAX_BODY: u64 = 16 << 20;
+
+/// The most a FastCGI answer's head may be (as SCGI's and uwsgi's).
+const MAX_HEAD: usize = 1 << 20;
 
 /// The request to its server, its answer back.
 pub async fn call(g: &Gateway, params: Vec<(String, String)>, headers: &http::HeaderMap, body: Body, max_body: u64) -> Result<Response<Body>, String> {
@@ -260,6 +271,9 @@ async fn fastcgi(mut io: Box<dyn Io>, vars: &[(String, String)], body: &Bytes, w
                     buf.extend_from_slice(&c);
                     if let Some(at) = head_end(&buf) {
                         return Ok::<_, String>(Some(at));
+                    }
+                    if buf.len() > MAX_HEAD {
+                        return Err("the answer's head is too big".to_string());
                     }
                 }
                 STDERR => crate::log::error("fastcgi", String::from_utf8_lossy(&c).trim()),

@@ -2,8 +2,11 @@
 //! The hashes htpasswd and Caddy write: bcrypt ($2y$, $2b$, $2a$), Apache's MD5 ($apr1$), MD5
 //! crypt ($1$), SHA-256/512 crypt ($5$, $6$), {SHA}, {PLAIN}; Caddy's bcrypt may be in base64.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::net::IpAddr;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 
@@ -12,13 +15,68 @@ use base64::Engine;
 pub struct Basic {
     pub realm: String,
     pub users: HashMap<String, String>,
-    /// Logins already checked (a bcrypt check costs milliseconds): user, password → good.
-    ok: Mutex<HashMap<(String, String), bool>>,
+    /// Logins already checked and good (a bcrypt check costs milliseconds), by a keyed hash of
+    /// user and password: no password is kept in memory as it is.
+    ok: Mutex<HashSet<(u64, u64)>>,
+}
+
+/// What a check came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Good,
+    Bad,
+    /// Too many bad ones from this address just now: 429, no hash checked.
+    Throttled,
+}
+
+/// Bad logins an address may have in a minute before it waits.
+const FAILS_PER_MINUTE: u32 = 10;
+
+/// Bad logins by address: how many, since when.
+static FAILS: std::sync::LazyLock<Mutex<HashMap<IpAddr, (u32, Instant)>>> = std::sync::LazyLock::new(Default::default);
+
+/// The hash checks running at once: as many as there are cores, so that a flood of bad passwords
+/// waits its turn instead of taking every thread from the other sites and the tunnels.
+static CHECKS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2)));
+
+/// The keys of the cache's hash, new at each start.
+static KEYS: std::sync::LazyLock<(RandomState, RandomState)> = std::sync::LazyLock::new(|| (RandomState::new(), RandomState::new()));
+
+/// A bcrypt hash of nothing anyone knows: an unknown user costs what a known one does.
+const DUMMY: &str = "$2y$10$ACyL6WhouauLoxp1AwZHW..UOxvbLKxBrSEFInf.R.aroSxRrlf4y";
+
+fn key(user: &str, pass: &str) -> (u64, u64) {
+    let h = |s: &RandomState| {
+        let mut x = s.build_hasher();
+        user.hash(&mut x);
+        0u8.hash(&mut x);
+        pass.hash(&mut x);
+        x.finish()
+    };
+    (h(&KEYS.0), h(&KEYS.1))
+}
+
+fn throttled(ip: IpAddr) -> bool {
+    let Ok(m) = FAILS.lock() else { return false };
+    m.get(&ip).is_some_and(|(n, since)| *n >= FAILS_PER_MINUTE && since.elapsed() < Duration::from_secs(60))
+}
+
+fn failed(ip: IpAddr) {
+    let Ok(mut m) = FAILS.lock() else { return };
+    if m.len() > 100_000 {
+        m.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(60));
+    }
+    let e = m.entry(ip).or_insert((0, Instant::now()));
+    if e.1.elapsed() >= Duration::from_secs(60) {
+        *e = (0, Instant::now());
+    }
+    e.0 += 1;
 }
 
 impl Basic {
     pub fn new(realm: String, users: HashMap<String, String>) -> Basic {
-        Basic { realm, users, ok: Mutex::new(HashMap::new()) }
+        Basic { realm, users, ok: Mutex::new(HashSet::new()) }
     }
 
     /// An htpasswd file's users: `name:hash` lines, # comments.
@@ -38,25 +96,41 @@ impl Basic {
         Ok(Basic::new(realm, users))
     }
 
-    /// Whether an Authorization header's login is one of the users.
-    pub fn check(&self, header: Option<&str>) -> bool {
-        let Some(v) = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic "))) else { return false };
-        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(v.trim()) else { return false };
-        let Ok(raw) = String::from_utf8(raw) else { return false };
-        let Some((user, pass)) = raw.split_once(':') else { return false };
-        let Some(hash) = self.users.get(user) else { return false };
-        let key = (user.to_string(), pass.to_string());
-        if let Some(ok) = self.ok.lock().ok().and_then(|m| m.get(&key).copied()) {
-            return ok;
+    /// Whether an Authorization header's login is one of the users. The hash is checked off the
+    /// async threads, a few at a time; an address with too many bad logins waits a minute.
+    pub async fn check(&self, header: Option<&str>, ip: IpAddr) -> Verdict {
+        let Some(v) = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic "))) else { return Verdict::Bad };
+        if throttled(ip) {
+            return Verdict::Throttled;
         }
-        let ok = verify(pass, hash);
-        if let Ok(mut m) = self.ok.lock() {
-            if m.len() > 10_000 {
-                m.clear();
+        let login = base64::engine::general_purpose::STANDARD.decode(v.trim()).ok().and_then(|raw| String::from_utf8(raw).ok());
+        let Some((user, pass)) = login.as_deref().and_then(|l| l.split_once(':')) else {
+            failed(ip);
+            return Verdict::Bad;
+        };
+        let k = key(user, pass);
+        if self.ok.lock().is_ok_and(|m| m.contains(&k)) {
+            return Verdict::Good;
+        }
+        let known = self.users.get(user);
+        let hash = known.cloned().unwrap_or_else(|| DUMMY.to_string());
+        let pass = pass.to_string();
+        let good = match CHECKS.acquire().await {
+            Ok(_permit) => tokio::task::spawn_blocking(move || verify(&pass, &hash)).await.unwrap_or(false),
+            Err(_) => false,
+        } && known.is_some();
+        if good {
+            if let Ok(mut m) = self.ok.lock() {
+                if m.len() > 10_000 {
+                    m.clear();
+                }
+                m.insert(k);
             }
-            m.insert(key, ok);
+            Verdict::Good
+        } else {
+            failed(ip);
+            Verdict::Bad
         }
-        ok
     }
 }
 
@@ -90,6 +164,11 @@ pub fn verify(pass: &str, hash: &str) -> bool {
         }
     }
     false
+}
+
+/// Equal in constant time (for tokens elsewhere too).
+pub fn eq_ct(a: &[u8], b: &[u8]) -> bool {
+    eq(a, b)
 }
 
 /// Equal in constant time.
@@ -181,8 +260,28 @@ mod tests {
         let b = bcrypt::hash("secret", 4).unwrap();
         assert!(verify("secret", &b) && !verify("x", &b));
         assert!(verify("secret", &base64::engine::general_purpose::STANDARD.encode(&b)));
+        assert!(!verify("secret", DUMMY) && bcrypt::verify("secret", DUMMY).is_ok(), "DUMMY must be a real bcrypt hash");
+    }
+
+    #[tokio::test]
+    async fn logins_and_too_many_bad_ones() {
+        let b = bcrypt::hash("secret", 4).unwrap();
         let a = Basic::new("r".into(), [("u".to_string(), b)].into_iter().collect());
         let h = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:secret"));
-        assert!(a.check(Some(&h)) && !a.check(Some("Basic dTp4")) && !a.check(None));
+        let me: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(a.check(Some(&h), me).await, Verdict::Good);
+        assert_eq!(a.check(Some(&h), me).await, Verdict::Good); // from the cache
+        assert_eq!(a.check(None, me).await, Verdict::Bad);
+        // An unknown user is bad, though its password hashes the dummy.
+        let nobody = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("x:secret"));
+        assert_eq!(a.check(Some(&nobody), me).await, Verdict::Bad);
+        // Ten bad ones from an address: it waits, even with the right password.
+        let them: IpAddr = "192.0.2.2".parse().unwrap();
+        let bad = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:nope"));
+        for _ in 0..FAILS_PER_MINUTE {
+            assert_eq!(a.check(Some(&bad), them).await, Verdict::Bad);
+        }
+        assert_eq!(a.check(Some(&h), them).await, Verdict::Throttled);
+        assert_eq!(a.check(Some(&h), me).await, Verdict::Good);
     }
 }

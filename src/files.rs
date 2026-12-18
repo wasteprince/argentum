@@ -43,9 +43,12 @@ pub enum Found {
     Missing,
 }
 
-/// The URI's file under a base: decoded, nothing above the base.
+/// The URI's file under a base, nothing above it. The URI is already decoded and normalized
+/// (uri::normalize): it is not decoded again, so `%252e` stays a name with a percent sign.
 pub fn path_of(base: &str, rel: &str) -> Option<PathBuf> {
-    let rel = percent_decode(rel)?;
+    if rel.contains('\0') {
+        return None;
+    }
     let mut p = PathBuf::from(base);
     for c in Path::new(&rel).components() {
         match c {
@@ -55,30 +58,6 @@ pub fn path_of(base: &str, rel: &str) -> Option<PathBuf> {
         }
     }
     Some(p)
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    if !s.contains('%') {
-        return Some(s.to_string());
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let h = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    let s = String::from_utf8(out).ok()?;
-    if s.contains('\0') {
-        return None;
-    }
-    Some(s)
 }
 
 impl Files {
@@ -394,8 +373,9 @@ mod tests {
         assert_eq!(http_date(UNIX_EPOCH + Duration::from_secs(784111777)), "Sun, 06 Nov 1994 08:49:37 GMT");
         assert_eq!(path_of("/srv", "/a/b.html").unwrap(), PathBuf::from("/srv/a/b.html"));
         assert!(path_of("/srv", "/a/../../etc/passwd").is_none());
-        assert!(path_of("/srv", "/a/%2e%2e/%2e%2e/etc").is_none());
-        assert_eq!(path_of("/srv", "/a%20b").unwrap(), PathBuf::from("/srv/a b"));
+        // Decoded once, before: a second escape is a name, not a step up.
+        assert_eq!(path_of("/srv", "/a/%2e%2e/x").unwrap(), PathBuf::from("/srv/a/%2e%2e/x"));
+        assert_eq!(path_of("/srv", "/a b").unwrap(), PathBuf::from("/srv/a b"));
         assert_eq!(type_of(Path::new("x.CSS"), ""), "text/css");
         let f = Files { alias: Some("/data/".into()), prefix: "/static/".into(), ..Default::default() };
         assert_eq!(f.locate("/static/x.js").unwrap(), PathBuf::from("/data/x.js"));

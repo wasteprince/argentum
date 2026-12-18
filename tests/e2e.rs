@@ -3159,3 +3159,130 @@ async fn h3_headers_coming_at_the_idle_end_are_answered() {
     assert!(!got.is_empty());
     drop(p);
 }
+
+/// A request written as it is over TLS with this SNI: the status line and the body.
+async fn tls_raw(port: u16, sni: &str, req: &[u8]) -> (String, String) {
+    let mut t = tls(port, sni, "http/1.1", b"").await.unwrap();
+    t.write_all(req).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (head.lines().next().unwrap_or("").to_string(), body.to_string())
+}
+
+/// A backend that reads the whole body and says how long it was.
+async fn body_counter() -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", free_port())).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else { continue };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let n = req.into_body().collect().await.map(|b| b.to_bytes().len()).unwrap_or(0);
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!("body={n}")))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    port
+}
+
+/// The attacks of the security audit, each closed: a site that asks for client certificates
+/// named on another site's handshake (421); rules on paths stepped around with %XX, `//`, `.`
+/// and `..`; a chunked body past max-body; two Host headers; too many bad passwords (429).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audits_attacks_stay_closed() {
+    let site = fake_site().await;
+    let counter = body_counter().await;
+    let https = free_port();
+    let dir = std::env::temp_dir().join(format!("argentum-audit-{}", free_port()));
+    let www = dir.join("www");
+    std::fs::create_dir_all(www.join(".git")).unwrap();
+    std::fs::write(www.join(".git/config"), "SECRET-GIT").unwrap();
+    std::fs::write(www.join(".env"), "SECRET-ENV").unwrap();
+    std::fs::write(www.join("index.html"), "home").unwrap();
+    let ca = dir.join("ca.pem");
+    {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        std::fs::write(&ca, p.self_signed(&KeyPair::generate().unwrap()).unwrap().pem()).unwrap();
+    }
+    let hash = "$2y$04$OMxbjF3Q4XmA7pM7Zx0NUOPkOW5h1Yn7Pp9yS9c0fM6wCw0x0aZyu";
+    let p = run_conf(
+        &format!(
+            r#"
+listen {https}
+tls CERT KEY
+site open.test {{
+    root {w}
+    route ~ /\. {{ deny all }}
+}}
+site mtls.test {{
+    client-ca {ca} required
+    respond 200 "SECRET-MTLS"
+}}
+site deny.test {{
+    route /private* {{ deny all }}
+    proxy 127.0.0.1:{site}
+}}
+site body.test {{
+    max-body 1k
+    proxy 127.0.0.1:{counter}
+}}
+site auth.test {{
+    basic-auth "r" {{
+        u {hash}
+    }}
+    respond 200 "in"
+}}
+"#,
+            w = www.display(),
+            ca = ca.display()
+        ),
+        "",
+        Some(https),
+    );
+    let get = |sni: &'static str, host: &'static str, path: &'static str| async move { tls_raw(https, sni, format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await };
+    // mTLS: the handshake of a site that asks nothing, the Host (or the absolute URI) of one that does.
+    assert!(get("open.test", "mtls.test", "/").await.0.contains(" 421 "));
+    assert!(get("open.test", "open.test", "https://mtls.test/").await.0.contains(" 421 "));
+    assert!(get("mtls.test", "mtls.test", "/").await.0.contains(" 400 "));
+    // Hidden files: the rule holds for every spelling of the path.
+    for path in ["/.git/config", "/%2egit/config", "/%2Eenv", "/x/../.env", "//.env"] {
+        let (status, body) = get("open.test", "open.test", path).await;
+        assert!(status.contains(" 403 ") && !body.contains("SECRET"), "{path}: {status} {body}");
+    }
+    // Encoded twice: a name with a percent sign in it, not the hidden directory.
+    assert!(get("open.test", "open.test", "/%252egit/config").await.0.contains(" 404 "));
+    // A denied prefix before a backend.
+    for path in ["/private/x", "/%70rivate/x", "//private/x", "/./private/x", "/pub/../private/x"] {
+        assert!(get("deny.test", "deny.test", path).await.0.contains(" 403 "), "{path}");
+    }
+    // Above the root, or a NUL: 400.
+    for path in ["/../etc/passwd", "/a%00b", "/%2e%2e/x"] {
+        assert!(get("deny.test", "deny.test", path).await.0.contains(" 400 "), "{path}");
+    }
+    // What the backend gets is the path as matched.
+    let (status, _) = get("deny.test", "deny.test", "/pub/./a//b").await;
+    assert!(status.contains(" 200 "), "{status}");
+    // max-body holds for a chunked body too.
+    let big = "x".repeat(200_000);
+    let chunked = format!("POST / HTTP/1.1\r\nHost: body.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{big}\r\n0\r\n\r\n", big.len());
+    assert!(tls_raw(https, "body.test", chunked.as_bytes()).await.0.contains(" 413 "));
+    let (status, body) = tls_raw(https, "body.test", b"POST / HTTP/1.1\r\nHost: body.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+    assert!(status.contains(" 200 ") && body == "body=5", "{status} {body}");
+    // Two Host headers.
+    assert!(tls_raw(https, "open.test", b"GET / HTTP/1.1\r\nHost: open.test\r\nHost: mtls.test\r\nConnection: close\r\n\r\n").await.0.contains(" 400 "));
+    // Bad passwords: after ten in a minute, 429 without a hash checked.
+    let bad = "GET / HTTP/1.1\r\nHost: auth.test\r\nAuthorization: Basic dTp3cm9uZw==\r\nConnection: close\r\n\r\n";
+    let mut last = String::new();
+    for _ in 0..12 {
+        last = tls_raw(https, "auth.test", bad.as_bytes()).await.0;
+    }
+    assert!(last.contains(" 429 "), "{last}");
+    drop(p);
+}

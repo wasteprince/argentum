@@ -398,3 +398,101 @@ mod tests {
         assert!(sent <= (8 + 16 + 8 + 1) << 10, "{sent} bytes went in");
     }
 }
+
+/// The error a request body ends with when it goes past its limit (client_max_body_size): the
+/// caller answers 413 for it, whatever the body's framing (chunked, HTTP/2, HTTP/3).
+#[derive(Debug)]
+pub struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client intended to send too large body")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// Whether an error is, or was caused by, a body past its limit.
+pub fn too_large(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(x) = cur {
+        if x.is::<TooLarge>() {
+            return true;
+        }
+        cur = x.source();
+    }
+    false
+}
+
+/// A body that ends with TooLarge once more than `max` bytes have come (0: no limit); `hit` is
+/// set then, for a caller that only sees the error as the server's.
+pub fn limit(b: Body, max: u64, hit: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Body {
+    if max == 0 {
+        return b;
+    }
+    Limit { inner: b, left: max, hit }.boxed()
+}
+
+struct Limit {
+    inner: Body,
+    left: u64,
+    hit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl http_body::Body for Limit {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let got = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_frame(cx));
+        if let Some(Ok(f)) = &got {
+            if let Some(d) = f.data_ref() {
+                let n = d.len() as u64;
+                if n > this.left {
+                    this.left = 0;
+                    this.hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return std::task::Poll::Ready(Some(Err(Box::new(TooLarge))));
+                }
+                this.left -= n;
+            }
+        }
+        std::task::Poll::Ready(got)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_past_its_limit_ends_too_large() {
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Two frames of 6: the second goes past 10.
+        let two = futures_lite_iter(vec![Bytes::from_static(b"123456"), Bytes::from_static(b"123456")]).boxed();
+        let mut l = limit(two, 10, hit.clone());
+        assert!(l.frame().await.unwrap().is_ok());
+        let e = l.frame().await.unwrap().unwrap_err();
+        assert!(too_large(e.as_ref()) && hit.load(std::sync::atomic::Ordering::Relaxed));
+        let fine = limit(full("1234567890"), 10, hit.clone()).collect().await.unwrap().to_bytes();
+        assert_eq!(&fine[..], b"1234567890");
+    }
+
+    struct Frames(std::collections::VecDeque<Bytes>);
+    impl http_body::Body for Frames {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(|b| Ok(http_body::Frame::data(b))))
+        }
+    }
+    fn futures_lite_iter(v: Vec<Bytes>) -> Frames {
+        Frames(v.into())
+    }
+}
