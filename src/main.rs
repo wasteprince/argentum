@@ -301,6 +301,8 @@ fn raise_nofile(want: u64) {
 /// No transparent huge pages for the process: where the system gives them to all
 /// (transparent_hugepage/enabled: always), a few KB used in each 2 MB keep the whole of it.
 fn no_huge_pages() {
+    // Linux only (prctl); elsewhere there is nothing to turn off.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
     }
