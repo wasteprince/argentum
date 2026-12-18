@@ -565,7 +565,7 @@ fn read_token(path: &str) -> Result<String, String> {
 
 /// nginx's stub_status, word for word:
 /// the client connections open now (HTTP/3's too), those accepted and handled, the requests so
-/// far; Writing: requests being answered, Waiting: connections between requests.
+/// far; Writing: requests being answered (a tunnel is one till it closes), Waiting: connections between requests.
 pub fn stub_status() -> String {
     let open = crate::server::OPEN.load(Relaxed) as u64 + crate::server::H3_OPEN.load(Relaxed) as u64;
     let accepted = crate::server::ACCEPTED.load(Relaxed) + crate::server::H3_ACCEPTED.load(Relaxed);

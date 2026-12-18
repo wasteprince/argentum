@@ -1,0 +1,15 @@
+# The release's image, from the binaries the release workflow has built (bin/amd64, bin/arm64):
+# the static binary and the default settings.conf, nothing else (no shell, no package manager;
+# the CA roots are in the binary). To build from the sources: the Dockerfile at the top.
+FROM scratch
+ARG TARGETARCH
+ENV PATH=/usr/local/bin:/usr/bin:/bin
+COPY --chmod=755 bin/${TARGETARCH}/argentum /usr/bin/argentum
+COPY --chmod=644 settings.conf /etc/argentum/settings.conf
+# /run for the pid file `argentum reload` and `stop` read (/tmp where /run is not writable).
+WORKDIR /tmp
+WORKDIR /run
+WORKDIR /
+EXPOSE 80 443 443/udp
+VOLUME /data
+CMD ["argentum", "run"]

@@ -571,7 +571,22 @@ fn respond(r: &crate::config::Respond, v: &Vars) -> Result<Response<Body>, BoxEr
 pub static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A request's place in CURRENT: held until its answer's body ends, or its tunnel closes.
 struct Current;
+
+impl Current {
+    fn new() -> Current {
+        CURRENT.fetch_add(1, Ordering::Relaxed);
+        Current
+    }
+    /// The answer holds the place while it has a body to send.
+    fn until_sent(self, r: Response<Body>) -> Response<Body> {
+        if hyper::body::Body::is_end_stream(r.body()) {
+            return r;
+        }
+        r.map(|b| crate::body::hold(b, self))
+    }
+}
 
 impl Drop for Current {
     fn drop(&mut self) {
@@ -585,8 +600,7 @@ impl<T: hyper::body::Body<Data = bytes::Bytes, Error: Into<BoxError>> + Send + S
 
 pub async fn handle<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Conn>, req: Request<B>) -> Result<Response<Body>, BoxError> {
     REQUESTS.fetch_add(1, Ordering::Relaxed);
-    CURRENT.fetch_add(1, Ordering::Relaxed);
-    let _current = Current;
+    let current = Current::new();
     let compiled = state.load_full();
     // Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400).
     if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
@@ -597,7 +611,7 @@ pub async fn handle<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<C
     let Some(site) = compiled.site(&host) else {
         return Ok(own(if nginx() { StatusCode::NOT_FOUND } else { StatusCode::OK }));
     };
-    serve(&compiled, site, &c, req, true, host).await
+    serve(&compiled, site, &c, req, true, host).await.map(|r| current.until_sent(r))
 }
 
 /// What the request comes to once nginx's part (scripts, locations, files, error pages) is done.
@@ -1665,13 +1679,15 @@ async fn tunnel(lease: crate::balance::Lease, slots: Vec<crate::limits::ConnSlot
     }
     let up_side = hyper::upgrade::on(&mut resp);
     let tunnel_buffer = crate::tuning::for_host(sni).tunnel_buffer;
+    let current = Current::new();
     tokio::spawn(async move {
-        // The server counts the tunnel in flight while it is open, and so do the limits.
-        let _lease = (lease, slots);
+        // The server counts the tunnel in flight while it is open, and so do the limits and the
+        // status.
+        let _lease = (lease, slots, current);
         let (Ok(a), Ok(b)) = (client_side.await, up_side.await) else { return };
         let mut a = TokioIo::new(a);
         let mut b = TokioIo::new(b);
-        let _ = crate::body::pipe(&mut a, &mut b, tunnel_buffer).await;
+        let _ = crate::body::pipe(&mut a, &mut b, tunnel_buffer, crate::body::LINGER).await;
     });
     // The 101: the upstream's headers, the proxy's own name, no Via.
     let mut r = resp.map(|_| empty());
@@ -1697,9 +1713,8 @@ pub async fn plain<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Co
         let host = host_of(&req, &c);
         if let Some(site) = compiled.http_site(&host, c.local.port()) {
             REQUESTS.fetch_add(1, Ordering::Relaxed);
-            CURRENT.fetch_add(1, Ordering::Relaxed);
-            let _current = Current;
-            return serve(&compiled, site, &c, req, false, host).await;
+            let current = Current::new();
+            return serve(&compiled, site, &c, req, false, host).await.map(|r| current.until_sent(r));
         }
     }
     redirect(state, req).await

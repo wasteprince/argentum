@@ -126,25 +126,46 @@ impl http_body::Body for Coalesce {
 /// How much of a tunnel's bytes that are there already go on as one frame.
 pub const COALESCE: usize = 64 << 10;
 
+/// How long a tunnel one side of which has ended may go without a byte before it is closed.
+pub const LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A tunnel's two ways, copied until both end (tokio's copy_bidirectional, without its two
 /// buffers a tunnel): a read goes into the worker's own buffer and is written on at once, and
 /// only what the other side does not take now is kept, in a buffer of the tunnel's own until it
 /// is written. A quiet tunnel (most of a node's WebSockets) holds no buffer at all; one whose
-/// reader is slow holds at most `max` a way, and is not read meanwhile. Errors end both ways.
-pub async fn pipe<A, B>(a: &mut A, b: &mut B, max: usize) -> std::io::Result<()>
+/// reader is slow holds at most `max` a way, and is not read meanwhile. Errors end both ways, and
+/// so does `linger` without a byte either way once one side has ended: a peer that never closes
+/// its own side would hold the tunnel, and its place in the limits, for good. While bytes still
+/// wait for a slow reader it is ten times that: the last of them leave from TLS's own buffer,
+/// which does not show here.
+pub async fn pipe<A, B>(a: &mut A, b: &mut B, max: usize, linger: std::time::Duration) -> std::io::Result<()>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     let (mut ab, mut ba) = (Way::default(), Way::default());
+    // Made when a side ends: a tunnel open both ways has no timer. With it, whether bytes waited
+    // when it was set.
+    let mut timer: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, bool)> = None;
+    use std::future::Future;
     std::future::poll_fn(|cx| {
         let x = ab.poll(cx, &mut *a, &mut *b, max)?;
         let y = ba.poll(cx, &mut *b, &mut *a, max)?;
         if x.is_ready() && y.is_ready() {
-            std::task::Poll::Ready(Ok(()))
-        } else {
-            std::task::Poll::Pending
+            return std::task::Poll::Ready(Ok(()));
         }
+        let moved = std::mem::take(&mut ab.moved) | std::mem::take(&mut ba.moved);
+        if !ab.eof && !ba.eof {
+            return std::task::Poll::Pending;
+        }
+        let waits = ab.waits() || ba.waits();
+        let limit = if waits { linger * 10 } else { linger };
+        let (t, waited) = timer.get_or_insert_with(|| (Box::pin(tokio::time::sleep(limit)), waits));
+        if moved || *waited != waits {
+            t.as_mut().reset(tokio::time::Instant::now() + limit);
+            *waited = waits;
+        }
+        t.as_mut().poll(cx).map(|()| Err(std::io::ErrorKind::TimedOut.into()))
     })
     .await
 }
@@ -156,6 +177,8 @@ struct Way {
     left: Option<(Vec<u8>, usize)>,
     /// Written since the last flush.
     unflushed: bool,
+    /// Bytes were read or written since pipe last looked.
+    moved: bool,
     /// The reader ended; the writer is shut once all is written.
     eof: bool,
     done: bool,
@@ -167,6 +190,11 @@ thread_local! {
 }
 
 impl Way {
+    /// Something read, or the end, has not gone out on the other side yet.
+    fn waits(&self) -> bool {
+        self.left.is_some() || self.unflushed || (self.eof && !self.done)
+    }
+
     fn poll<R, W>(&mut self, cx: &mut std::task::Context<'_>, r: &mut R, w: &mut W, max: usize) -> std::task::Poll<std::io::Result<()>>
     where
         R: tokio::io::AsyncRead + Unpin + ?Sized,
@@ -182,7 +210,10 @@ impl Way {
                 while *at < buf.len() {
                     match Pin::new(&mut *w).poll_write(cx, &buf[*at..]) {
                         Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
-                        Poll::Ready(Ok(n)) => *at += n,
+                        Poll::Ready(Ok(n)) => {
+                            *at += n;
+                            self.moved = true;
+                        }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Pending => return Poll::Pending,
                     }
@@ -213,6 +244,7 @@ impl Way {
                             self.eof = true;
                             return Poll::Ready(Ok(()));
                         }
+                        self.moved = true;
                         // Written on now; what the writer does not take waits in a buffer of its own.
                         let mut at = 0;
                         while at < got {
@@ -339,7 +371,7 @@ mod tests {
         let (client, mut a) = tokio::io::duplex(4096);
         let (b, server) = tokio::io::duplex(4096);
         let mut b = Slow { w: b, n: 1000, flip: false };
-        let p = tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10).await });
+        let p = tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10, LINGER).await });
         let up: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let down: Vec<u8> = (0..200_000u32).map(|i| (i * 13 % 241) as u8).collect();
         let (u, d) = (up.clone(), down.clone());
@@ -383,7 +415,7 @@ mod tests {
         // The server never reads: the pipe keeps at most its own `max`, the client is held back.
         let (mut client, mut a) = tokio::io::duplex(8 << 10);
         let (mut b, _server) = tokio::io::duplex(8 << 10);
-        tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10).await });
+        tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10, LINGER).await });
         let sent = std::sync::Arc::new(AtomicUsize::new(0));
         let n = sent.clone();
         let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async move {
@@ -396,6 +428,89 @@ mod tests {
         // Two pipes of 8 KB and the tunnel's 16 KB, no more.
         let sent = sent.load(Ordering::Relaxed);
         assert!(sent <= (8 + 16 + 8 + 1) << 10, "{sent} bytes went in");
+    }
+
+    /// One side ends and the other never closes its own: what was sent arrives, then the tunnel
+    /// goes after `linger` without a byte, whichever side it is. With both open it stays.
+    #[tokio::test]
+    async fn a_side_left_open_is_let_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let linger = std::time::Duration::from_millis(300);
+        let step = std::time::Duration::from_millis(100);
+        for server_ends in [true, false] {
+            let (client, mut a) = tokio::io::duplex(8 << 10);
+            let (mut b, server) = tokio::io::duplex(8 << 10);
+            let p = tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10, linger).await });
+            let (mut ends, mut stays) = if server_ends { (server, client) } else { (client, server) };
+            // Quiet, both open: no time limit.
+            tokio::time::sleep(linger * 2).await;
+            assert!(!p.is_finished());
+            ends.write_all(b"last words").await.unwrap();
+            ends.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            stays.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"last words");
+            // The way still open goes on as long as bytes do, past the limit.
+            for _ in 0..8 {
+                tokio::time::sleep(step).await;
+                stays.write_all(b"x").await.unwrap();
+                assert_eq!(ends.read_u8().await.unwrap(), b'x');
+            }
+            let t = std::time::Instant::now();
+            let end = tokio::time::timeout(linger * 10, p).await.expect("the tunnel stayed").unwrap();
+            assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(t.elapsed() >= linger / 2, "{:?}", t.elapsed());
+        }
+    }
+
+    /// A writer whose flush takes its time without a word, as TLS's does to a slow client.
+    struct LateFlush {
+        w: tokio::io::DuplexStream,
+        ready: std::pin::Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl tokio::io::AsyncWrite for LateFlush {
+        fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.w).poll_write(cx, b)
+        }
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            use std::future::Future;
+            self.ready.as_mut().poll(cx).map(Ok)
+        }
+        fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            std::task::ready!(self.as_mut().poll_flush(cx))?;
+            std::pin::Pin::new(&mut self.w).poll_shutdown(cx)
+        }
+    }
+
+    impl tokio::io::AsyncRead for LateFlush {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.w).poll_read(cx, b)
+        }
+    }
+
+    /// The last bytes to a slow client have longer than the limit of a tunnel with nothing to
+    /// send, and not for ever; the limit starts anew once they are out.
+    #[tokio::test]
+    async fn the_last_bytes_have_time_to_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let linger = std::time::Duration::from_millis(200);
+        for (flush, whole) in [(linger * 4, true), (linger * 50, false)] {
+            let (mut client, a) = tokio::io::duplex(8 << 10);
+            let (mut b, mut server) = tokio::io::duplex(8 << 10);
+            let mut a = LateFlush { w: a, ready: Box::pin(tokio::time::sleep(flush)) };
+            let t = std::time::Instant::now();
+            let p = tokio::spawn(async move { pipe(&mut a, &mut b, 16 << 10, linger).await });
+            server.write_all(b"last words").await.unwrap();
+            drop(server);
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"last words");
+            let end = tokio::time::timeout(linger * 20, p).await.expect("the tunnel stayed").unwrap();
+            assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            let least = if whole { flush + linger } else { linger * 10 };
+            assert!(t.elapsed() >= least, "{:?}", t.elapsed());
+        }
     }
 }
 

@@ -1,27 +1,78 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
-  <img src=".github/assets/banner-light.svg" alt="Argentum — TLS reverse proxy для VPN-нод и сайтов" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+    <img src=".github/assets/banner-light.svg" alt="Argentum — reverse proxy с TLS для VPN-нод и сайтов" width="100%">
+  </picture>
+</p>
 
-[![Релиз](https://img.shields.io/github/v/release/wasteprince/argentum?label=релиз&color=555)](https://github.com/wasteprince/argentum/releases/latest)
-[![Тесты](https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=тесты)](https://github.com/wasteprince/argentum/actions/workflows/ci.yml)
-[![Лицензия](https://img.shields.io/badge/лицензия-MIT-555)](LICENSE)
+<p align="center">
+  <a href="https://github.com/wasteprince/argentum/releases/latest"><img alt="Релиз" src="https://img.shields.io/github/v/release/wasteprince/argentum?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7&color=38bdf8&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/actions/workflows/ci.yml"><img alt="Тесты" src="https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=%D1%82%D0%B5%D1%81%D1%82%D1%8B&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/pkgs/container/argentum"><img alt="Docker" src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white&style=flat-square"></a>
+  <a href="INSTALL.md#4-docker"><img alt="Sigstore" src="https://img.shields.io/badge/%D0%BF%D0%BE%D0%B4%D0%BF%D0%B8%D1%81%D1%8C-Sigstore-7c3aed?style=flat-square"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-static%20musl-dea584?logo=rust&logoColor=black&style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-6e7681?style=flat-square"></a>
+</p>
 
-**Русский** · [English](README.en.md)
+<p align="center">
+  <b>Один статический бинарник</b> · <b>свой понятный конфиг</b> · <b>Let's Encrypt из коробки</b>
+  <br>
+  <a href="#установка">Установка</a> ·
+  <a href="#пример">Пример</a> ·
+  <a href="#vpn-нода">VPN-нода</a> ·
+  <a href="#возможности">Возможности</a> ·
+  <a href="#производительность">Производительность</a> ·
+  <a href="ДОКУМЕНТАЦИЯ.md">Документация</a> ·
+  <a href="README.en.md">English</a>
+</p>
 
 Argentum — reverse proxy с TLS для VPN-нод и сайтов. Один статический бинарник, свой формат
 конфига (`argentum.conf`) и встроенный выпуск сертификатов Let's Encrypt, включая wildcard через
 Cloudflare.
 
-- [Установка](#установка)
-- [Пример](#пример)
-- [Сертификаты](#сертификаты)
-- [VPN-нода](#vpn-нода)
-- [Возможности](#возможности)
-- [Производительность](#производительность)
-- [Команды](#команды)
-- [Сборка](#сборка)
-- [Документация](#документация)
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**🔐 TLS без забот**<br>
+Let's Encrypt по HTTP-01 и wildcard через Cloudflare. Продление и подмена сертификата — без
+перезапуска.
+
+</td>
+<td width="33%" valign="top">
+
+**🛰️ Для VPN-нод**<br>
+XHTTP, gRPC и WebSocket к Xray без буферизации; HTTP/3 с BBR; режим `node` для долгих туннелей.
+
+</td>
+<td width="33%" valign="top">
+
+**⚡ Быстрый**<br>
+На тех же CPU — в 1.5–2 раза больше потоков и рукопожатий, чем у nginx и Caddy. Воркер на ядро.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🧭 Маршруты как в nginx**<br>
+`=`, `^`, регулярки, `map`, `geo`, `rewrite`, переменные nginx — в коротком конфиге.
+
+</td>
+<td valign="top">
+
+**🛡️ Без сюрпризов**<br>
+Ошибка — с файлом и строкой, конфиг не применяется наполовину. `reload` без обрыва соединений.
+
+</td>
+<td valign="top">
+
+**📦 Подписанные релизы**<br>
+Образ amd64/arm64 без оболочки, подпись Sigstore, SBOM и происхождение сборки.
+
+</td>
+</tr>
+</table>
 
 ## Установка
 
@@ -39,8 +90,11 @@ Docker (amd64, arm64):
 ```bash
 docker run -d --name argentum --network host \
   -v ./argentum:/etc/argentum -v ./data:/data \
-  ghcr.io/wasteprince/argentum
+  ghcr.io/wasteprince/argentum:0.2
 ```
+
+Образ — только бинарник, подписан сборкой релиза (Sigstore); как проверить — в
+[INSTALL.md](INSTALL.md#4-docker).
 
 Архивы под каждую архитектуру — в [Releases](https://github.com/wasteprince/argentum/releases).
 Установка вручную, Docker Compose, переход с nginx и Caddy — в [INSTALL.md](INSTALL.md).
@@ -133,17 +187,34 @@ random-two), health checks, sticky cookies, очереди, повторы, ли
 
 ## Производительность
 
-6 ядер, каждому прокси выделено 2 CPU, одинаковые конфигурация и upstream.
+Argentum 0.2.1, Caddy 2.11.9 и nginx 1.31.11 перед одним и тем же upstream, каждый в Docker на
+тех же двух CPU (AMD EPYC, виртуальная машина на 8 vCPU), со своими настройками по умолчанию и
+минимальным конфигом: TLS 1.3 и HTTP/2 на 9443, upstream по h2c. Медиана 5 прогонов.
 
-| | Caddy 2.11 | Argentum |
-|---|---:|---:|
-| 4 ГБ через 200 потоков HTTP/2 | 2470 Мбит/с | 3236 Мбит/с |
-| CPU на передачу | 21.6 с | 13.6 с |
-| Новые TLS-соединения | 1346/с | 1873/с |
-| CPU на рукопожатие | ~10 мс | ~5.7 мс |
-| Память | 760–860 МБ | 27–30 МБ |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/bench-dark.svg">
+  <img src=".github/assets/bench-light.svg" alt="Argentum, Caddy и nginx: скорость, рукопожатия, CPU, память" width="100%">
+</picture>
 
-Бенчмарк: `cargo run --release --example bench -- sink|streams|handshakes`.
+<details>
+<summary>Цифры</summary>
+
+| | nginx 1.31 | Caddy 2.11 | Argentum 0.2.1 |
+|---|---:|---:|---:|
+| 4 ГБ через 200 потоков HTTP/2 | 8750 Мбит/с | 6826 Мбит/с | **13678 Мбит/с** |
+| CPU на передачу 4 ГБ | 6.6 с | 8.3 с | **3.7 с** |
+| Новые TLS-соединения | 3919/с | 3091/с | **6444/с** |
+| CPU на соединение (рукопожатие и запрос) | 0.50 мс | 0.61 мс | **0.27 мс** |
+| Память процесса на потоках, пик | **239 МБ** | 982 МБ | 288 МБ |
+| Вся память на потоках, с буферами сокетов | **344 МБ** | 986 МБ | **344 МБ** |
+
+CPU и память — из cgroup контейнера. Память на потоках в основном — данные в пути: окна HTTP/2
+режима `node` (2 МБ на поток).
+
+</details>
+
+Повторить: `cargo build --release --example bench && bench/run.sh 5` — конфиги всех трёх в
+[bench/run.sh](bench/run.sh).
 
 ## Команды
 

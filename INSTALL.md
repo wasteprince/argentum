@@ -44,8 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/wasteprince/argentum/main/install.s
 argentum validate && systemctl enable --now argentum
 ```
 
-Конкретная версия: `ARGENTUM_VERSION=v0.1.0` перед `sh`
-(`curl … | sudo ARGENTUM_VERSION=v0.1.0 sh`).
+Конкретная версия: `ARGENTUM_VERSION=v0.2.0` перед `sh`
+(`curl … | sudo ARGENTUM_VERSION=v0.2.0 sh`).
 
 ## 3. Вручную из релиза
 
@@ -66,7 +66,18 @@ sudo systemctl daemon-reload
 
 ## 4. Docker
 
-Образ: `ghcr.io/wasteprince/argentum` (amd64 и arm64). Пример — [deploy/docker-compose.yml](deploy/docker-compose.yml):
+Образ: `ghcr.io/wasteprince/argentum` (amd64 и arm64): бинарник и `settings.conf` по умолчанию,
+без оболочки и пакетов. Теги: `0.2.3` — эта версия, `0.2` — последняя 0.2.x, `latest` — последняя.
+Каждый образ подписан сборкой релиза (cosign, без ключа) и несёт SBOM и происхождение сборки:
+
+```bash
+cosign verify ghcr.io/wasteprince/argentum:0.2.3 \
+  --certificate-identity-regexp '^https://github.com/wasteprince/argentum/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/wasteprince/argentum:0.2.3 --repo wasteprince/argentum
+```
+
+Пример — [deploy/docker-compose.yml](deploy/docker-compose.yml):
 
 ```bash
 mkdir -p /opt/argentum/argentum && cd /opt/argentum

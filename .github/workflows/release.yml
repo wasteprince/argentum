@@ -2,9 +2,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+# Each job asks for what it needs. Actions are pinned by commit, the version in a comment.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 jobs:
   build:
     strategy:
@@ -15,51 +15,113 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1-alpine
     steps:
-      - uses: actions/checkout@v4
-      - run: apk add --no-cache musl-dev gcc g++ make cmake perl tar
-      - run: cargo build --release --bin argentum
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag is the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      # In Alpine for a static musl binary. Not as the job's container: GitHub's actions do not
+      # run in Alpine containers on arm64.
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -c '
+            apk add --no-cache musl-dev gcc g++ make cmake perl &&
+            cargo build --release --locked --bin argentum'
+          target/release/argentum version
       - name: Pack
         run: |
           mkdir pkg
-          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md README.en.md INSTALL.md LICENSE pkg/
-          tar -czf argentum-linux-${{ matrix.arch }}.tar.gz -C pkg .
-      - uses: actions/upload-artifact@v4
+          cp target/release/argentum settings.conf .env.example deploy/argentum.service README.md README.en.md INSTALL.md CHANGES.md LICENSE pkg/
+          tar -czf argentum-linux-${{ matrix.arch }}.tar.gz --owner=0 --group=0 -C pkg .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: argentum-linux-${{ matrix.arch }}
           path: argentum-linux-${{ matrix.arch }}.tar.gz
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
       - run: sha256sum argentum-linux-*.tar.gz > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      # Build provenance of the archives, signed by this workflow (Sigstore):
+      # gh attestation verify argentum-linux-x86_64.tar.gz --repo wasteprince/argentum
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: argentum-linux-*.tar.gz
+      - name: The version's part of CHANGES.md
+        run: awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v);next} on' CHANGES.md > notes.md
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
             argentum-linux-*.tar.gz
             SHA256SUMS
-          generate_release_notes: true
+          body_path: notes.md
+  # The image: the binaries above and the default settings.conf on an empty base, for amd64 and
+  # arm64, tagged X.Y.Z, X.Y and latest. Its layers carry the time of the tag's commit, so the
+  # same binaries make the same image. Signed by this workflow (cosign, keyless), with an SBOM and
+  # the build's provenance.
   image:
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - name: The binaries
+        run: |
+          mkdir -p bin/amd64 bin/arm64
+          tar -xzf argentum-linux-x86_64.tar.gz -C bin/amd64 ./argentum
+          tar -xzf argentum-linux-aarch64.tar.gz -C bin/arm64 ./argentum
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: name
-        run: echo "repo=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          push: true
-          platforms: linux/amd64,linux/arm64
+          images: ${{ env.IMAGE }}
           tags: |
-            ghcr.io/${{ steps.name.outputs.repo }}:latest
-            ghcr.io/${{ steps.name.outputs.repo }}:${{ github.ref_name }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          sbom: true
+          provenance: mode=max
+          outputs: type=image,rewrite-timestamp=true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # cosign verify ghcr.io/wasteprince/argentum:X.Y.Z
+      #   --certificate-identity-regexp '^https://github.com/wasteprince/argentum/\.github/workflows/release\.yml@refs/tags/v'
+      #   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Sign
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

@@ -1,27 +1,79 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.en.svg">
-  <img src=".github/assets/banner-light.en.svg" alt="Argentum — TLS reverse proxy for VPN nodes and websites" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.en.svg">
+    <img src=".github/assets/banner-light.en.svg" alt="Argentum — a TLS reverse proxy for VPN nodes and websites" width="100%">
+  </picture>
+</p>
 
-[![Release](https://img.shields.io/github/v/release/wasteprince/argentum?color=555)](https://github.com/wasteprince/argentum/releases/latest)
-[![Tests](https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=tests)](https://github.com/wasteprince/argentum/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-555)](LICENSE)
+<p align="center">
+  <a href="https://github.com/wasteprince/argentum/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/wasteprince/argentum?label=release&color=38bdf8&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/wasteprince/argentum/ci.yml?branch=main&label=tests&style=flat-square"></a>
+  <a href="https://github.com/wasteprince/argentum/pkgs/container/argentum"><img alt="Docker" src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white&style=flat-square"></a>
+  <a href="INSTALL.md#4-docker"><img alt="Sigstore" src="https://img.shields.io/badge/signed-Sigstore-7c3aed?style=flat-square"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-static%20musl-dea584?logo=rust&logoColor=black&style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-6e7681?style=flat-square"></a>
+</p>
 
-[Русский](README.md) · **English**
+<p align="center">
+  <b>One static binary</b> · <b>a config of its own</b> · <b>Let's Encrypt built in</b>
+  <br>
+  <a href="#install">Install</a> ·
+  <a href="#example">Example</a> ·
+  <a href="#vpn-node">VPN node</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="ДОКУМЕНТАЦИЯ.md">Docs</a> ·
+  <a href="README.md">Русский</a>
+</p>
 
 Argentum is a TLS reverse proxy for VPN nodes and websites. One static binary, a config format of
 its own (`argentum.conf`), and built-in Let's Encrypt certificates, wildcards through Cloudflare
 included.
 
-- [Install](#install)
-- [Example](#example)
-- [Certificates](#certificates)
-- [VPN node](#vpn-node)
-- [Features](#features)
-- [Performance](#performance)
-- [Commands](#commands)
-- [Building](#building)
-- [Documentation](#documentation)
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**🔐 TLS that looks after itself**<br>
+Let's Encrypt over HTTP-01, wildcards through Cloudflare. Renewed and swapped in without a
+restart.
+
+</td>
+<td width="33%" valign="top">
+
+**🛰️ Made for VPN nodes**<br>
+XHTTP, gRPC and WebSocket to Xray unbuffered; HTTP/3 with BBR; a `node` mode for long tunnels.
+
+</td>
+<td width="33%" valign="top">
+
+**⚡ Fast**<br>
+On the same CPUs, 1.5 to 2 times the streams and handshakes of nginx and Caddy. A worker per
+core.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🧭 nginx-style routing**<br>
+`=`, `^`, regexes, `map`, `geo`, `rewrite`, nginx variables — in a short config.
+
+</td>
+<td valign="top">
+
+**🛡️ No surprises**<br>
+Errors come with file and line; a config is never half-applied. `reload` keeps connections.
+
+</td>
+<td valign="top">
+
+**📦 Signed releases**<br>
+An amd64/arm64 image without a shell, signed with Sigstore, with an SBOM and build provenance.
+
+</td>
+</tr>
+</table>
 
 ## Install
 
@@ -39,8 +91,11 @@ Docker (amd64, arm64):
 ```bash
 docker run -d --name argentum --network host \
   -v ./argentum:/etc/argentum -v ./data:/data \
-  ghcr.io/wasteprince/argentum
+  ghcr.io/wasteprince/argentum:0.2
 ```
+
+The image is the binary alone, signed by the release build (Sigstore); how to check it is in
+[INSTALL.md](INSTALL.md#4-docker).
 
 Archives for each architecture are on [Releases](https://github.com/wasteprince/argentum/releases).
 Manual installation, Docker Compose and moving over from nginx or Caddy are covered in
@@ -135,17 +190,34 @@ Only errors are logged.
 
 ## Performance
 
-6 cores, 2 CPUs allotted to each proxy, identical configuration and upstream.
+Argentum 0.2.1, Caddy 2.11.9 and nginx 1.31.11 in front of the same upstream, each in Docker on
+the same two CPUs (AMD EPYC, an 8 vCPU virtual machine), with its own defaults and the least
+config: TLS 1.3 and HTTP/2 on 9443, an h2c upstream. The median of 5 runs.
 
-| | Caddy 2.11 | Argentum |
-|---|---:|---:|
-| 4 GB over 200 HTTP/2 streams | 2470 Mbit/s | 3236 Mbit/s |
-| CPU for the transfer | 21.6 s | 13.6 s |
-| New TLS connections | 1346/s | 1873/s |
-| CPU per handshake | ~10 ms | ~5.7 ms |
-| Memory | 760–860 MB | 27–30 MB |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/bench-dark.en.svg">
+  <img src=".github/assets/bench-light.en.svg" alt="Argentum, Caddy and nginx: throughput, handshakes, CPU, memory" width="100%">
+</picture>
 
-Benchmark: `cargo run --release --example bench -- sink|streams|handshakes`.
+<details>
+<summary>The numbers</summary>
+
+| | nginx 1.31 | Caddy 2.11 | Argentum 0.2.1 |
+|---|---:|---:|---:|
+| 4 GB over 200 HTTP/2 streams | 8750 Mbit/s | 6826 Mbit/s | **13678 Mbit/s** |
+| CPU for the 4 GB | 6.6 s | 8.3 s | **3.7 s** |
+| New TLS connections | 3919/s | 3091/s | **6444/s** |
+| CPU per connection (handshake and a request) | 0.50 ms | 0.61 ms | **0.27 ms** |
+| Process memory under the streams, peak | **239 MB** | 982 MB | 288 MB |
+| All memory under the streams, socket buffers included | **344 MB** | 986 MB | **344 MB** |
+
+CPU and memory come from the container's cgroup. The memory under the streams is mostly data in
+flight: the HTTP/2 windows of the `node` mode (2 MB a stream).
+
+</details>
+
+To repeat it: `cargo build --release --example bench && bench/run.sh 5`; the configs of all three
+are in [bench/run.sh](bench/run.sh).
 
 ## Commands
 
