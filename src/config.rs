@@ -741,7 +741,10 @@ pub fn real_ip(chain: &str, nets: &[Net]) -> Option<std::net::IpAddr> {
 /// What a config allows that is likely not meant: said by `validate` and at start, not refused.
 pub fn warnings(cfg: &Config) -> Vec<String> {
     let mut w = Vec::new();
-    if cfg.front.proxy_protocol.as_ref().is_some_and(|n| n.is_empty()) {
+    // A port on 127.0.0.1 alone (behind Xray, a local hop) is reached from this machine only.
+    let local = |p: &u16| cfg.https_local_ports.contains(p) || (cfg.http_local && cfg.http_port == Some(*p));
+    let open_pp = cfg.pp_ports.is_empty() || !cfg.pp_ports.iter().all(local);
+    if open_pp && cfg.front.proxy_protocol.as_ref().is_some_and(|n| n.is_empty()) {
         w.push("proxy-protocol без списка сетей: заголовку PROXY верят от любого адреса, кто достучится до порта, тот назовёт любой адрес клиента (proxy-protocol 10.0.0.0/8)".to_string());
     }
     if cfg.front.trusted.is_empty() && (!cfg.front.client_ip_headers.is_empty()) {
