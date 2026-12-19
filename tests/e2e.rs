@@ -3261,6 +3261,14 @@ async fn the_audits_attacks_stay_closed() {
     std::fs::write(www.join(".git/config"), "SECRET-GIT").unwrap();
     std::fs::write(www.join(".env"), "SECRET-ENV").unwrap();
     std::fs::write(www.join("index.html"), "home").unwrap();
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |b: &[u8]| www.join(std::ffi::OsStr::from_bytes(b));
+        std::fs::write(name(b"x\xff"), "raw-ff").unwrap();
+        std::fs::write(www.join("y\u{FFFD}"), "utf8-fffd").unwrap();
+        std::fs::create_dir_all(name(b"d\xfe")).unwrap();
+        std::fs::write(name(b"d\xfe").join("index.html"), "dir-fe").unwrap();
+    }
     let ca = dir.join("ca.pem");
     {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
@@ -3332,6 +3340,18 @@ site auth.test {{
     // Bytes that are not UTF-8: a path like any other, as nginx and Caddy have it. Not a file;
     // to the backend as it came, or with a location's prefix swapped, the bytes escaped again.
     assert!(get("open.test", "open.test", "/%ff").await.0.contains(" 404 "));
+    // A file is opened by its own bytes, as nginx does: `/x%ff` and `/x%fe` are two names, and
+    // neither is the file whose name has U+FFFD in it.
+    let file = |path: &'static str| async move {
+        let (status, body) = get("open.test", "open.test", path).await;
+        (status.split(' ').nth(1).unwrap_or("").to_string(), body)
+    };
+    assert_eq!(file("/x%ff").await, ("200".into(), "raw-ff".into()));
+    assert_eq!(file("/x%fe").await.0, "404");
+    assert_eq!(file("/y%EF%BF%BD").await, ("200".into(), "utf8-fffd".into()));
+    assert_eq!(file("/y%ff").await.0, "404");
+    assert_eq!(file("/d%fe/").await, ("200".into(), "dir-fe".into()));
+    assert_eq!(file("/d%ff/").await.0, "404");
     let seen = |path: &'static str| async move {
         let mut t = tls(https, "deny.test", "http/1.1", b"").await.unwrap();
         t.write_all(format!("GET {path} HTTP/1.1\r\nHost: deny.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();

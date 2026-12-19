@@ -613,6 +613,24 @@ pub async fn handle<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<C
     serve(&compiled, site, &c, req, true, host).await.map(|r| current.until_sent(r))
 }
 
+/// The bytes of a path for the file lookup. Bytes of the request that are not UTF-8 are U+FFFD
+/// in the text the rules and the script see; where the path starts with the request's own
+/// (`$uri`, `$uri/`, a directory's index), they are put back, so a file is opened by its own name,
+/// as nginx does, and `/x%ff` and `/x%fe` are two names, not one. A path a rewrite made anew
+/// stays its text.
+fn on_disk<'a>(path: &'a str, norm0: &str, norm_bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    if norm_bytes == norm0.as_bytes() {
+        return path.as_bytes().into();
+    }
+    // `/` is the same byte in both; the bytes that are not UTF-8 are never one.
+    let text = norm0.trim_end_matches('/');
+    let bytes = &norm_bytes[..norm_bytes.iter().rposition(|b| *b != b'/').map_or(0, |i| i + 1)];
+    match path.strip_prefix(text) {
+        Some(rest) => [bytes, rest.as_bytes()].concat().into(),
+        None => path.as_bytes().into(),
+    }
+}
+
 /// Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400),
 /// on any port.
 fn two_hosts<B>(req: &Request<B>, c: &Conn) -> Option<Response<Body>> {
@@ -905,7 +923,8 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                         for t in tries {
                             let t = env.render(t);
                             let dir = t.ends_with('/');
-                            if let Some(path) = f.locate(t.trim_end_matches('/')) {
+                            let found = f.locate(on_disk(t.trim_end_matches('/'), &norm0, &norm_bytes));
+                            if let Some(path) = found {
                                 let ok = std::fs::metadata(&path).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() });
                                 if ok {
                                     hit = Some((t, path, dir));
@@ -937,7 +956,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                                 }
                                 // Its index: nginx's index module goes there anew (its location may differ).
                                 env.uri = t;
-                                match f.find(&env.uri) {
+                                match f.find(on_disk(&env.uri, &norm0, &norm_bytes)) {
                                     crate::files::Found::File(p) => {
                                         if let Some(n) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                                             env.uri = format!("{}{n}", env.uri);
@@ -971,7 +990,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                             }
                         }
                     } else if px.upstreams.is_empty() && px.gateway.is_none() {
-                        match f.find(&env.uri) {
+                        match f.find(on_disk(&env.uri, &norm0, &norm_bytes)) {
                             // A directory's index: nginx's index module goes there anew.
                             crate::files::Found::File(p) if env.uri.ends_with('/') && p.file_name().is_some() => {
                                 env.uri = format!("{}{}", env.uri, p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -994,7 +1013,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                             }
                             crate::files::Found::Missing => {
                                 if nginx() {
-                                    crate::log::error("open", &format!("\"{}\" failed (2: No such file or directory)", f.locate(&env.uri).map(|p| p.display().to_string()).unwrap_or_default()));
+                                    crate::log::error("open", &format!("\"{}\" failed (2: No such file or directory)", f.locate(on_disk(&env.uri, &norm0, &norm_bytes)).map(|p| p.display().to_string()).unwrap_or_default()));
                                 }
                                 err = Some(404);
                             }
