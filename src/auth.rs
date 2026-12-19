@@ -42,10 +42,15 @@ const FAILS_PER_MINUTE: u32 = 10;
 /// Bad logins by address.
 static FAILS: std::sync::LazyLock<Fails> = std::sync::LazyLock::new(Fails::new);
 
+/// Woken when a login's check ends: the logins that wait for a place among their address's
+/// (Fails::admit) look again.
+static SETTLED: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// The hash checks running at once: as many as there are cores, so that a flood of bad passwords
-/// waits its turn instead of taking every thread from the other sites and the tunnels.
-static CHECKS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2)));
+/// waits its turn instead of taking every thread from the other sites and the tunnels. A check
+/// holds its permit until its hash is done, even if its client has gone.
+static CHECKS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2))));
 
 /// The keys of the cache's hash, new at each start.
 static KEYS: std::sync::LazyLock<(RandomState, RandomState)> = std::sync::LazyLock::new(|| (RandomState::new(), RandomState::new()));
@@ -97,12 +102,14 @@ fn key(user: &str, pass: &str) -> (u64, u64) {
     (h(&KEYS.0), h(&KEYS.1))
 }
 
-/// Bad logins by address, in a table of a fixed size: a slot is one word, an address's tag, its
-/// count and the second its minute began. A flood of new addresses (a malformed login costs no
-/// hash) takes no more memory and costs two loads and a compare-and-swap each, with no lock and no
-/// scan; an IPv6 client counts by its /64, the least a host has to itself. Two slots an address
-/// may take: a new one goes to a free or expired slot of the two, else over the one with fewer
-/// bad logins, so a flood of addresses tried once does not push out one that tried ten times.
+/// Bad logins by address, and its logins whose hash is being checked, in a table of a fixed size:
+/// a slot is one word, an address's tag, its bad logins, its logins being checked and the second
+/// its minute began. A flood of new addresses (a malformed login costs no hash) takes no more
+/// memory and costs two loads and a compare-and-swap each, with no lock and no scan; an IPv6
+/// client counts by its /64, the least a host has to itself. Two slots an address may take: a new
+/// one goes to a free or expired slot of the two, else over the one with fewer bad logins, so a
+/// flood of addresses tried once does not push out one that tried ten times; never over one with
+/// logins being checked.
 struct Fails {
     slots: Box<[AtomicU64]>,
     keys: RandomState,
@@ -115,12 +122,34 @@ const SLOTS: usize = 1 << 16;
 /// A second in the slot's 24 bits (194 days, then round again).
 const SECS: u32 = 0xff_ffff;
 
-fn pack(tag: u32, n: u8, since: u32) -> u64 {
-    ((tag as u64) << 32) | ((n as u64) << 24) | (since & SECS) as u64
+/// A slot: the address's tag (24 bits, never 0, an empty slot's), its bad logins, its logins being
+/// checked, the second its minute began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Slot {
+    tag: u32,
+    bad: u8,
+    checking: u8,
+    since: u32,
 }
 
-fn unpack(v: u64) -> (u32, u8, u32) {
-    ((v >> 32) as u32, (v >> 24) as u8, v as u32 & SECS)
+impl Slot {
+    fn pack(self) -> u64 {
+        ((self.tag as u64 & 0xff_ffff) << 40) | ((self.bad as u64) << 32) | ((self.checking as u64) << 24) | (self.since & SECS) as u64
+    }
+
+    fn unpack(v: u64) -> Slot {
+        Slot { tag: (v >> 40) as u32 & 0xff_ffff, bad: (v >> 32) as u8, checking: (v >> 24) as u8, since: v as u32 & SECS }
+    }
+}
+
+/// Whether a login's hash may be checked now.
+#[derive(Debug, PartialEq)]
+enum Admit {
+    Go,
+    /// Its address's bad logins and those being checked make the limit: once one of them is done.
+    Wait,
+    /// Its address has had as many bad logins as the limit this minute.
+    Throttled,
 }
 
 impl Fails {
@@ -132,7 +161,7 @@ impl Fails {
         self.epoch.elapsed().as_secs() as u32 & SECS
     }
 
-    /// The address's tag (never 0, an empty slot's) and its two slots.
+    /// The address's tag and its two slots.
     fn place(&self, ip: IpAddr) -> (u32, usize, usize) {
         let mut h = self.keys.build_hasher();
         match crate::config::canon(ip) {
@@ -140,66 +169,104 @@ impl Fails {
             IpAddr::V6(a) => (6u8, (u128::from(a) >> 64) as u64).hash(&mut h),
         }
         let h = h.finish();
-        (((h >> 32) as u32).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
+        (((h >> 40) as u32 & 0xff_ffff).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
     }
 
     fn live(&self, since: u32, now: u32) -> bool {
         now.wrapping_sub(since) & SECS < 60
     }
 
+    /// The address's slot of the two, if it has one, with its bad logins of a minute gone as 0;
+    /// else the one it may take, as a fresh one; none where both have logins of others being
+    /// checked. With the slot's value as it was, for the compare-and-swap.
+    fn find(&self, ip: IpAddr, now: u32) -> Option<(usize, u64, Slot)> {
+        let (tag, a, b) = self.place(ip);
+        let (va, vb) = (self.slots[a].load(Ordering::Relaxed), self.slots[b].load(Ordering::Relaxed));
+        let (ua, ub) = (Slot::unpack(va), Slot::unpack(vb));
+        let mine = |u: Slot| u.tag == tag && (self.live(u.since, now) || u.checking > 0);
+        let fresh = Slot { tag, bad: 0, checking: 0, since: now };
+        let own = |i: usize, v: u64, u: Slot| Some((i, v, if self.live(u.since, now) { u } else { Slot { checking: u.checking, ..fresh } }));
+        if mine(ua) {
+            return own(a, va, ua);
+        }
+        if mine(ub) {
+            return own(b, vb, ub);
+        }
+        let free = |u: Slot| u.tag == 0 || (!self.live(u.since, now) && u.checking == 0);
+        match (free(ua) || ua.checking == 0, free(ub) || ub.checking == 0) {
+            (false, false) => None,
+            (true, false) => Some((a, va, fresh)),
+            (false, true) => Some((b, vb, fresh)),
+            (true, true) if free(ua) || (!free(ub) && ua.bad <= ub.bad) => Some((a, va, fresh)),
+            (true, true) => Some((b, vb, fresh)),
+        }
+    }
+
     fn throttled(&self, ip: IpAddr) -> bool {
         let (tag, a, b) = self.place(ip);
         let now = self.now();
         [a, b].iter().any(|&i| {
-            let (t, n, since) = unpack(self.slots[i].load(Ordering::Relaxed));
-            t == tag && n as u32 >= FAILS_PER_MINUTE && self.live(since, now)
+            let u = Slot::unpack(self.slots[i].load(Ordering::Relaxed));
+            u.tag == tag && u.bad as u32 >= FAILS_PER_MINUTE && self.live(u.since, now)
         })
     }
 
-    /// One more bad login for the address. With a cap, only while it has fewer: false where it
-    /// has as many (or where the slots are too busy to tell), and nothing counted.
-    fn count(&self, ip: IpAddr, cap: Option<u32>) -> bool {
-        let (tag, a, b) = self.place(ip);
-        // Tries against others at the same slot.
-        for _ in 0..64 {
-            let now = self.now();
-            let (va, vb) = (self.slots[a].load(Ordering::Relaxed), self.slots[b].load(Ordering::Relaxed));
-            let (ua, ub) = (unpack(va), unpack(vb));
-            let mine = |u: (u32, u8, u32)| u.0 == tag && self.live(u.2, now);
-            let free = |u: (u32, u8, u32)| u.0 == 0 || !self.live(u.2, now);
-            let full = |u: (u32, u8, u32)| cap.is_some_and(|c| u.1 as u32 >= c);
-            let (i, old, new) = if mine(ua) {
-                if full(ua) {
-                    return false;
-                }
-                (a, va, pack(tag, ua.1.saturating_add(1), ua.2))
-            } else if mine(ub) {
-                if full(ub) {
-                    return false;
-                }
-                (b, vb, pack(tag, ub.1.saturating_add(1), ub.2))
-            } else if free(ua) || (!free(ub) && ua.1 <= ub.1) {
-                (a, va, pack(tag, 1, now))
-            } else {
-                (b, vb, pack(tag, 1, now))
-            };
-            if self.slots[i].compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                return true;
-            }
-        }
-        cap.is_none()
-    }
-
-    /// A login counted before its check that was good after all: its place back.
-    fn refund(&self, ip: IpAddr) {
-        let (tag, a, b) = self.place(ip);
-        for _ in 0..64 {
-            let now = self.now();
-            let Some((i, v, (_, n, since))) = [a, b].into_iter().map(|i| (i, self.slots[i].load(Ordering::Relaxed))).map(|(i, v)| (i, v, unpack(v))).find(|(_, _, u)| u.0 == tag && u.1 > 0 && self.live(u.2, now)) else { return };
-            if self.slots[i].compare_exchange(v, pack(tag, n - 1, since), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+    /// One more bad login (one that cost no hash). Where both slots have logins of others being
+    /// checked, it is not counted.
+    fn failed(&self, ip: IpAddr) {
+        loop {
+            let Some((i, old, u)) = self.find(ip, self.now()) else { return };
+            let new = Slot { bad: u.bad.saturating_add(1), ..u };
+            if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 return;
             }
         }
+    }
+
+    /// A place for a login's check among its address's: while its bad logins and those being
+    /// checked are fewer than the limit. So a burst of bad logins at once gets no more than the
+    /// limit's hashes checked, and a login waits only for others to be done, never for nothing.
+    fn admit(&self, ip: IpAddr) -> Admit {
+        loop {
+            let Some((i, old, u)) = self.find(ip, self.now()) else { return Admit::Wait };
+            if u.bad as u32 >= FAILS_PER_MINUTE {
+                return Admit::Throttled;
+            }
+            if u.bad as u32 + u.checking as u32 >= FAILS_PER_MINUTE {
+                return Admit::Wait;
+            }
+            let new = Slot { checking: u.checking + 1, ..u };
+            if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return Admit::Go;
+            }
+        }
+    }
+
+    /// A check done: its place given back, and a bad login counted if the hash said so.
+    fn settle(&self, ip: IpAddr, bad: bool) {
+        loop {
+            let now = self.now();
+            let Some((i, old, u)) = self.find(ip, now).filter(|(_, _, u)| u.checking > 0) else { return };
+            let new = Slot { checking: u.checking - 1, bad: u.bad.saturating_add(bad as u8), ..u };
+            if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
+/// A login whose hash is being checked: its place among its address's, given back when it goes,
+/// as a bad login if the hash said so. It goes with the check, not with the request: a client that
+/// leaves gives back the place of a login not yet checked, and one checked counts as it came out.
+struct Checking {
+    ip: IpAddr,
+    bad: bool,
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        FAILS.settle(self.ip, self.bad);
+        SETTLED.notify_waiters();
     }
 }
 
@@ -208,7 +275,7 @@ fn throttled(ip: IpAddr) -> bool {
 }
 
 fn failed(ip: IpAddr) {
-    FAILS.count(ip, None);
+    FAILS.failed(ip);
 }
 
 impl Basic {
@@ -265,25 +332,34 @@ impl Basic {
             failed(ip);
             return Verdict::Bad;
         }
-        // The login counts as a bad one before its hash is checked, and only while the address has
-        // fewer than the limit: a burst sent at once, all of it past the check above before the
-        // first hash is done, cannot outrun the limit. A good one gives its place back.
-        if !FAILS.count(ip, Some(FAILS_PER_MINUTE)) {
-            return Verdict::Throttled;
-        }
-        let pass = pass.to_string();
-        let good = match CHECKS.acquire().await {
-            Ok(_permit) => tokio::task::spawn_blocking(move || {
-                // Every one checked, none skipped on the answer of another.
-                let all: Vec<bool> = hashes.iter().map(|h| verify(&pass, h)).collect();
-                known && all.last() == Some(&true)
-            })
-            .await
-            .unwrap_or(false),
-            Err(_) => false,
+        // A place among the address's logins being checked: while its bad ones this minute and
+        // those being checked are fewer than the limit, else once one of those is done. A burst of
+        // bad logins gets no more hashes checked than the limit; a good login is never refused
+        // for others still being checked, only for bad ones.
+        let checking = loop {
+            let settled = SETTLED.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            match FAILS.admit(ip) {
+                Admit::Go => break Checking { ip, bad: false },
+                Admit::Throttled => return Verdict::Throttled,
+                Admit::Wait => settled.await,
+            }
         };
+        let Ok(permit) = CHECKS.clone().acquire_owned().await else { return Verdict::Bad };
+        let pass = pass.to_string();
+        let good = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut checking = checking;
+            // Every one checked, none skipped on the answer of another.
+            let all: Vec<bool> = hashes.iter().map(|h| verify(&pass, h)).collect();
+            let good = known && all.last() == Some(&true);
+            checking.bad = !good;
+            good
+        })
+        .await
+        .unwrap_or(false);
         if good {
-            FAILS.refund(ip);
             if let Ok(mut m) = self.ok.lock() {
                 if m.len() > 10_000 {
                     m.clear();
@@ -468,7 +544,7 @@ mod tests {
         assert!(bad <= FAILS_PER_MINUTE as usize, "{bad} bad logins checked in a burst");
         assert_eq!(got[189], Verdict::Throttled, "the right password after the limit");
         assert_eq!(got.iter().filter(|v| **v == Verdict::Good).count(), 0);
-        // A good login gives its place back: a site's own user, a typo or two, then in.
+        // A good login leaves no count: a site's own user, a typo or two, then in.
         let me: IpAddr = "198.51.100.78".parse().unwrap();
         for _ in 0..FAILS_PER_MINUTE - 1 {
             assert_eq!(a.check(Some(&login("nope")), me).await, Verdict::Bad);
@@ -478,6 +554,53 @@ mod tests {
         }
         assert_eq!(a.check(Some(&login("nope")), me).await, Verdict::Bad);
         assert_eq!(a.check(Some(&login("nope")), me).await, Verdict::Throttled);
+    }
+
+    /// A right password is refused only for ten bad logins from its address, never for others
+    /// being checked or left unfinished: at once with other right ones (nothing cached yet, after
+    /// a restart), early in a burst of bad ones, after logins whose client went away. And a bad
+    /// login counts though its client goes away once its hash is being checked.
+    #[tokio::test]
+    async fn right_passwords_wait_only_for_bad_ones() {
+        let login = |p: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("u:{p}")));
+        async fn burst(a: &std::sync::Arc<Basic>, ip: IpAddr, n: usize, right: &[usize]) -> Vec<Verdict> {
+            let all: Vec<_> = (0..n)
+                .map(|i| {
+                    let p = if right.contains(&i) { "u:secret" } else { "u:nope" };
+                    let (a, h) = (a.clone(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(p)));
+                    tokio::spawn(async move { a.check(Some(&h), ip).await })
+                })
+                .collect();
+            let mut got = Vec::new();
+            for t in all {
+                got.push(t.await.unwrap());
+            }
+            got
+        }
+        let fresh = || std::sync::Arc::new(Basic::new("r".into(), [("u".to_string(), bcrypt::hash("secret", 4).unwrap())].into_iter().collect()));
+        // 30 right ones at once: all in (10 were, 20 refused).
+        let got = burst(&fresh(), "198.51.100.81".parse().unwrap(), 30, &(0..30).collect::<Vec<_>>()).await;
+        assert!(got.iter().all(|v| *v == Verdict::Good), "{got:?}");
+        // A right one early in a burst of bad ones: in, and the bad ones checked no more than ten.
+        let got = burst(&fresh(), "198.51.100.82".parse().unwrap(), 200, &[3]).await;
+        assert_eq!(got[3], Verdict::Good);
+        assert_eq!(got.iter().filter(|v| **v == Verdict::Bad).count(), FAILS_PER_MINUTE as usize);
+        // Clients that go away while their logins are checked or wait: nothing left behind.
+        let slow = Basic::new("r".into(), [("u".to_string(), bcrypt::hash("secret", 10).unwrap())].into_iter().collect());
+        let gone = std::time::Duration::from_millis(5);
+        let them: IpAddr = "198.51.100.83".parse().unwrap();
+        for _ in 0..12 {
+            let _ = tokio::time::timeout(gone, slow.check(Some(&login("secret")), them)).await;
+        }
+        assert_eq!(slow.check(Some(&login("secret")), them).await, Verdict::Good, "a right one after twelve gone");
+        let them: IpAddr = "198.51.100.84".parse().unwrap();
+        // As many as it takes for ten to have their hash checked (those gone while they waited
+        // for a turn leave nothing), within a few seconds.
+        let start = Instant::now();
+        while !throttled(them) && start.elapsed() < std::time::Duration::from_secs(5) {
+            let _ = tokio::time::timeout(gone, slow.check(Some(&login("nope")), them)).await;
+        }
+        assert_eq!(slow.check(Some(&login("secret")), them).await, Verdict::Throttled, "bad ones gone uncounted");
     }
 
     /// Every login is checked against one hash of each kind in the file, its user's own for its
@@ -561,11 +684,11 @@ mod tests {
         let t = Fails::new();
         let brute: IpAddr = "198.51.100.200".parse().unwrap();
         for _ in 0..FAILS_PER_MINUTE {
-            t.count(brute, None);
+            t.failed(brute);
         }
         let start = Instant::now();
         for i in 0..300_000u32 {
-            t.count(IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 1)), None);
+            t.failed(IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 1)));
             assert!(start.elapsed() < std::time::Duration::from_secs(3), "{i} addresses in {:?}", start.elapsed());
         }
         assert_eq!(t.slots.len(), SLOTS);
@@ -573,7 +696,7 @@ mod tests {
         let net = |last: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0xffff, 0, 0, 0, last));
         for i in 0..FAILS_PER_MINUTE {
             assert!(!t.throttled(net(9)));
-            t.count(net(i as u16), None);
+            t.failed(net(i as u16));
         }
         assert!(t.throttled(net(9)), "another address of the same /64");
         assert!(!t.throttled("198.51.100.201".parse().unwrap()));
