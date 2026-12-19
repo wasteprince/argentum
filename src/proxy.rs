@@ -734,11 +734,13 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
     let path0 = req.uri().path().to_string();
     let args0 = req.uri().query().map(str::to_string);
     // The path nginx would match locations with (%XX decoded, `//`, `.`, `..` resolved): routes,
-    // $uri, files and access rules see this one, so they cannot be stepped around.
-    let Some(norm0) = crate::uri::normalize(&path0) else {
+    // $uri, files and access rules see this one, so they cannot be stepped around. Its bytes go
+    // to the backend where a location's prefix is swapped.
+    let Some(norm_bytes) = crate::uri::normalized(&path0) else {
         crate::log::error("uri", &format!("client sent invalid request path: \"{path0}\""));
         return Ok(own(StatusCode::BAD_REQUEST));
     };
+    let norm0 = crate::uri::text(&norm_bytes);
     let server_name = site.hosts.first().map(String::as_str).unwrap_or("");
 
     // nginx's part: the server's script, the location, its script, access, files, error pages.
@@ -1156,12 +1158,13 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
             let args = env.args.as_deref().filter(|a| !a.is_empty()).map(|a| format!("?{a}")).unwrap_or_default();
             up_pq = match &proxy.rewrite {
                 Some((from, to)) if from.is_empty() && !changed => format!("{to}{args}"),
-                // A location's prefix swapped: on the normalized path, as nginx does.
-                Some((from, to)) if !changed => match env.uri.strip_prefix(from.as_str()) {
+                // A location's prefix swapped: on the normalized path, as nginx does, its bytes
+                // as they came (env.uri is norm_bytes as text here).
+                Some((from, to)) if !changed => match norm_bytes.strip_prefix(from.as_bytes()) {
                     Some(rest) => format!("{to}{}{args}", crate::uri::encode(rest)),
                     None => pq.clone(),
                 },
-                _ if changed => format!("{}{args}", crate::uri::encode(&env.uri)),
+                _ if changed => format!("{}{args}", crate::uri::encode(env.uri.as_bytes())),
                 _ => pq.clone(),
             };
         } else if let (Act::File(..) | Act::Listing(..), Some((px, _))) = (&act, found) {

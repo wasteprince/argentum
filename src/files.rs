@@ -44,7 +44,7 @@ pub enum Found {
 }
 
 /// The URI's file under a base, nothing above it. The URI is already decoded and normalized
-/// (uri::normalize): it is not decoded again, so `%252e` stays a name with a percent sign.
+/// (uri::normalized): it is not decoded again, so `%252e` stays a name with a percent sign.
 pub fn path_of(base: &str, rel: &str) -> Option<PathBuf> {
     if rel.contains('\0') {
         return None;

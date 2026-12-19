@@ -3234,6 +3234,7 @@ site mtls.test {{
 }}
 site deny.test {{
     route /private* {{ deny all }}
+    route /swap/ {{ proxy 127.0.0.1:{site}/v2/ }}
     proxy 127.0.0.1:{site}
 }}
 site body.test {{
@@ -3269,10 +3270,25 @@ site auth.test {{
     for path in ["/private/x", "/%70rivate/x", "//private/x", "/./private/x", "/pub/../private/x"] {
         assert!(get("deny.test", "deny.test", path).await.0.contains(" 403 "), "{path}");
     }
-    // Above the root, or a NUL: 400.
-    for path in ["/../etc/passwd", "/a%00b", "/%2e%2e/x"] {
+    // Above the root, a NUL, or an escape that is not two hex digits: 400.
+    for path in ["/../etc/passwd", "/a%00b", "/%2e%2e/x", "/a%2", "/a%+2", "/a%zz"] {
         assert!(get("deny.test", "deny.test", path).await.0.contains(" 400 "), "{path}");
     }
+    // Bytes that are not UTF-8: a path like any other, as nginx and Caddy have it. Not a file;
+    // to the backend as it came, or with a location's prefix swapped, the bytes escaped again.
+    assert!(get("open.test", "open.test", "/%ff").await.0.contains(" 404 "));
+    let seen = |path: &'static str| async move {
+        let mut t = tls(https, "deny.test", "http/1.1", b"").await.unwrap();
+        t.write_all(format!("GET {path} HTTP/1.1\r\nHost: deny.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split(' ').nth(1).unwrap_or("").to_string();
+        let path = text.lines().find(|l| l.to_ascii_lowercase().starts_with("x-seen-path: ")).map(|l| l[13..].to_string()).unwrap_or_default();
+        (status, path)
+    };
+    assert_eq!(seen("/api/%ff").await, ("200".into(), "/api/%ff".into()));
+    assert_eq!(seen("/swap/%ff/x").await, ("200".into(), "/v2/%FF/x".into()));
     // What the backend gets is the path as matched.
     let (status, _) = get("deny.test", "deny.test", "/pub/./a//b").await;
     assert!(status.contains(" 200 "), "{status}");
