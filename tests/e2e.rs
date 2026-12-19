@@ -3382,3 +3382,42 @@ site who.test {{
     }
     drop(p);
 }
+
+/// A ClientHello (or a PROXY header) that comes in two segments with a gap between them is
+/// answered as soon as its last part is in, not when a sleep in between ends: a post-quantum
+/// hello spans segments, and a lost one comes later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_in_parts_is_answered_when_its_last_part_comes() {
+    let (tls, pp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tls}\nlisten 127.0.0.1:{pp} proxy-protocol\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n"), "", Some(tls));
+    let hello = client_hello("a.test");
+    let pph = proxy_header(1, "203.0.113.5:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+    // From the last part sent to the server's first byte, the median of a few.
+    async fn answered(port: u16, first: &[u8], last: &[u8], gap: Duration) -> Duration {
+        let mut took = Vec::new();
+        for _ in 0..5 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.set_nodelay(true).unwrap();
+            s.write_all(first).await.unwrap();
+            tokio::time::sleep(gap).await;
+            let t0 = std::time::Instant::now();
+            s.write_all(last).await.unwrap();
+            let mut b = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b)).await.expect("answered in time").unwrap();
+            took.push(t0.elapsed());
+        }
+        took.sort();
+        took[2]
+    }
+    let mut rest = pph[3..].to_vec();
+    rest.extend_from_slice(&hello);
+    for gap in [50, 150, 400] {
+        let gap = Duration::from_millis(gap);
+        let h = answered(tls, &hello[..100], &hello[100..], gap).await;
+        assert!(h < Duration::from_millis(30), "a hello split {gap:?} apart answered {h:?} after its last part");
+        // Cut inside "PROXY": before a reader can tell v1 from v2, where it peeks.
+        let h = answered(pp, &pph[..3], &rest, gap).await;
+        assert!(h < Duration::from_millis(30), "a PROXY header split {gap:?} apart answered {h:?} after its last part");
+    }
+    drop(p);
+}
