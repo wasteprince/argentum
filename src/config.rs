@@ -732,18 +732,29 @@ pub fn trusts(nets: &[Net], ip: std::net::IpAddr) -> bool {
     nets.iter().any(|n| n.contains(ip))
 }
 
-/// The address the trust checks go by (`trust`, and "local" for `client-ip-from`). A PROXY
-/// header's client when its sender vouches for it: the sender is in `proxy-protocol`'s networks,
-/// or this machine (a local hop: Xray, a site's Unix socket); then a CDN's address a balancer
-/// names is trusted, and a client that came through a local hop is not local. Otherwise the
-/// connection's own peer: on a port that takes the header from anyone (no networks), whoever
-/// reaches it could name an address of `trust` and with it any client.
+/// Whether a PROXY header's sender vouches for the client it names: it is in `proxy-protocol`'s
+/// networks, or it is this machine (a loopback peer: Xray, a site's Unix socket and a stream
+/// relay reach the TLS port that way). On a port that takes the header from anyone (no networks)
+/// whoever reaches it could name any address.
+pub fn vouches(allow: &[Net], sender: std::net::IpAddr) -> bool {
+    let sender = canon(sender);
+    sender.is_loopback() || allow.iter().any(|n| n.contains(sender))
+}
+
+/// The address `trust` is matched against: a PROXY header's client when its sender vouches for
+/// it (a CDN's address a balancer names is trusted), else the connection's own peer.
 pub fn trust_peer(allow: &[Net], peer: std::net::IpAddr, named: Option<std::net::IpAddr>) -> std::net::IpAddr {
-    let peer = canon(peer);
     match named {
-        Some(c) if peer.is_loopback() || allow.iter().any(|n| n.contains(peer)) => canon(c),
-        _ => peer,
+        Some(c) if vouches(allow, peer) => canon(c),
+        _ => canon(peer),
     }
+}
+
+/// Whether a connection is this machine's own, for `client-ip-from`: no PROXY header named a
+/// client (none, LOCAL or UNKNOWN) and the peer is loopback. A client a header names is never
+/// local, whatever address it is given: a local hop names clients from outside.
+pub fn is_local(peer: std::net::IpAddr, named: Option<std::net::IpAddr>) -> bool {
+    named.is_none() && canon(peer).is_loopback()
 }
 
 /// The client's address in a chain of them (X-Forwarded-For): from the right, the first that is
@@ -767,7 +778,7 @@ pub fn warnings(cfg: &Config) -> Vec<String> {
     }
     for s in &cfg.sites {
         if s.client_from.is_some() && cfg.front.trusted.is_empty() {
-            w.push(format!("{}: client-ip-from верит заголовку только с loopback и сетей trust (за PROXY-заголовком — по адресу из него)", s.hosts.first().map(String::as_str).unwrap_or("_")));
+            w.push(format!("{}: client-ip-from верит заголовку только от сетей trust и с loopback без PROXY-заголовка", s.hosts.first().map(String::as_str).unwrap_or("_")));
         }
     }
     w
@@ -805,5 +816,12 @@ mod trust_tests {
         assert_eq!(trust_peer(&[], ip("::ffff:127.0.0.1"), Some(ip("::ffff:203.0.113.5"))), ip("203.0.113.5"));
         // No header (or LOCAL): the peer.
         assert_eq!(trust_peer(&balancers, ip("127.0.0.1"), None), ip("127.0.0.1"));
+        // Local: only a loopback peer that no header named a client for. A header's loopback
+        // address, from a balancer or a local hop, is not.
+        assert!(is_local(ip("127.0.0.1"), None) && is_local(ip("::1"), None));
+        assert!(!is_local(ip("10.0.0.5"), Some(ip("127.0.0.1"))));
+        assert!(!is_local(ip("127.0.0.1"), Some(ip("127.0.0.1"))));
+        assert!(!is_local(ip("127.0.0.1"), Some(ip("::ffff:127.0.0.1"))));
+        assert!(!is_local(ip("198.51.100.9"), None));
     }
 }

@@ -184,7 +184,7 @@ pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http
                     let mut s = s;
                     let cfg = routes.load_full();
                     // `listen 8080 http proxy-protocol`: the balancer's header first, as on TLS ports.
-                    let (peer, by) = match front_client(&cfg.cfg, &mut s, peer, local).await {
+                    let (peer, by, local_peer) = match front_client(&cfg.cfg, &mut s, peer, local).await {
                         Ok(Some(c)) => c,
                         Ok(None) => return,
                         Err(e) => {
@@ -193,7 +193,6 @@ pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http
                         }
                     };
                     let trusted = crate::config::trusts(&cfg.cfg.front.trusted, by);
-                    let local_peer = by.is_loopback();
                     drop(cfg);
                     let conn = Arc::new(crate::proxy::Conn { peer, local, trusted, local_peer, sni: None, client_cert: None });
                     // HTTP/1.1, and HTTP/2 without TLS (h2c) for those who ask for it.
@@ -340,13 +339,13 @@ fn notsent_lowat(s: &TcpStream, bytes: usize) {
 }
 
 /// The client of a connection: its peer, or whom the PROXY header of the balancer in front names
-/// where the port takes one; and the address the trust checks go by (config::trust_peer). None:
-/// closed without a word (no header where the port must have one, a broken one, none in time,
-/// or the peer gone).
-async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Option<(SocketAddr, std::net::IpAddr)>, String> {
+/// where the port takes one; the address `trust` is matched against (config::trust_peer); and
+/// whether the connection is this machine's own (config::is_local). None: closed without a word
+/// (no header where the port must have one, a broken one, none in time, or the peer gone).
+async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Option<(SocketAddr, std::net::IpAddr, bool)>, String> {
     let peer_ip = crate::config::canon(peer.ip());
     let client = SocketAddr::new(peer_ip, peer.port());
-    let alone = Ok(Some((client, peer_ip)));
+    let alone = Ok(Some((client, peer_ip, crate::config::is_local(peer_ip, None))));
     // Port 0 in the config: the Unix sockets' own TLS port.
     let own = crate::sockets::OWN_PORT.load(std::sync::atomic::Ordering::Relaxed);
     let Some(required) = cfg.proxy_protocol_at(local.port(), own) else { return alone };
@@ -362,7 +361,7 @@ async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: Sock
     match crate::proxyproto::read_header(s, wait).await {
         Ok(crate::proxyproto::Header::Client(a)) if believed => {
             let named = crate::config::canon(a.ip());
-            Ok(Some((SocketAddr::new(named, a.port()), crate::config::trust_peer(allow, peer_ip, Some(named)))))
+            Ok(Some((SocketAddr::new(named, a.port()), crate::config::trust_peer(allow, peer_ip, Some(named)), crate::config::is_local(peer_ip, Some(named)))))
         }
         Ok(crate::proxyproto::Header::Client(_)) | Ok(crate::proxyproto::Header::Local) => alone,
         // A prober that speaks first, as a client without a balancer would.
@@ -379,9 +378,8 @@ async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: Op
     low_latency(&s, &crate::tuning::get());
     let local = s.local_addr().map_err(|e| e.to_string())?;
     let compiled = shared.routes.load_full();
-    let Some((client, by)) = front_client(&compiled.cfg, &mut s, peer, local).await? else { return Ok(()) };
+    let Some((client, by, local_peer)) = front_client(&compiled.cfg, &mut s, peer, local).await? else { return Ok(()) };
     let trusted = crate::config::trusts(&compiled.cfg.front.trusted, by);
-    let local_peer = by.is_loopback();
     let (h1, h2) = (compiled.cfg.h1, compiled.cfg.h2);
     drop(compiled);
     // A name no site has, or none: Caddy's alert, no handshake.

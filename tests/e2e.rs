@@ -3465,6 +3465,93 @@ site who.test {{
     drop(p);
 }
 
+/// A GET over TLS (HTTP/1.1) on a connection already made, after these bytes, with these
+/// headers: the status and the body.
+async fn get_over<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(mut io: T, name: &str, prefix: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    io.write_all(prefix).await.unwrap();
+    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from(name.to_string()).unwrap(), io).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(t)).await.unwrap();
+    tokio::spawn(conn);
+    let mut req = Request::get("/").header("host", name);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = send.send_request(req.body(empty()).unwrap()).await.unwrap();
+    let status = r.status().as_u16();
+    (status, text(r).await)
+}
+
+/// A TCP connection from this address to its own port (a socket just made may not listen yet).
+async fn connect_from(src: std::net::IpAddr, port: u16) -> TcpStream {
+    for _ in 0..50 {
+        let s = if src.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }.unwrap();
+        s.bind(SocketAddr::new(src, 0)).unwrap();
+        match s.connect(SocketAddr::new(src, port)).await {
+            Ok(c) => return c,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    panic!("{src}:{port} does not answer")
+}
+
+/// A client a PROXY header names is never this machine's own, whatever address it is given;
+/// and a stream relay with accept-proxy passes on only an address it checked (from
+/// `proxy-protocol from` or this machine), else the connection's own: Argentum's TLS port
+/// trusts the relay, as it trusts every local hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_names_no_local_client_and_a_relay_launders_nothing() {
+    let (tls, relay) = (free_port(), free_port());
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls} proxy-protocol optional
+tls CERT KEY
+trust 192.0.2.0/24
+client-ip-header X-Forwarded-For
+stream {relay} accept-proxy to self send-proxy v2
+site cip.test {{
+    client-ip-from X-Real-IP
+    deny 203.0.113.0/24
+    respond 200 "ip=$remote_addr"
+}}
+site who.test {{
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    let server: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let pp = |c: &str| proxy_header(1, format!("{c}:40000").parse().unwrap(), server);
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let real = [("x-real-ip", "198.51.100.8")];
+    let xff = [("x-forwarded-for", "198.51.100.7")];
+    // This machine, no header: its X-Real-IP is believed.
+    assert_eq!(get_over(connect_from(lo, tls).await, "cip.test", b"", &real).await, (200, "ip=198.51.100.8".into()));
+    // A header naming 127.0.0.1 (a local hop's, a balancer's): not local, X-Real-IP not believed.
+    assert_eq!(get_over(connect_from(lo, tls).await, "cip.test", &pp("127.0.0.1"), &real).await, (200, "ip=127.0.0.1".into()));
+    // Through the relay from this machine: the client it names goes on, trusted where `trust`
+    // says (a CDN), denied where `deny` says.
+    assert_eq!(get_over(connect_from(lo, relay).await, "who.test", &pp("192.0.2.10"), &xff).await, (200, "ip=198.51.100.7".into()));
+    assert_eq!(get_over(connect_from(lo, relay).await, "cip.test", &pp("203.0.113.5"), &real).await.0, 403);
+    // Through the relay from outside, where no `proxy-protocol from` takes it: what the header
+    // claims stays behind; the relay names the connection's own address.
+    match outside_addr() {
+        Some(me) => {
+            let ip = format!("ip={me}");
+            assert_eq!(get_over(connect_from(me, relay).await, "who.test", &pp("192.0.2.10"), &xff).await, (200, ip.clone()), "trust bought through the relay");
+            assert_eq!(get_over(connect_from(me, relay).await, "cip.test", &pp("127.0.0.1"), &real).await, (200, ip), "local bought through the relay");
+        }
+        None => eprintln!("no address but loopback: the relay's outside case is not tried"),
+    }
+    drop(p);
+}
+
 /// A ClientHello (or a PROXY header) that comes in two segments with a gap between them is
 /// answered as soon as its last part is in, not when a sleep in between ends: a post-quantum
 /// hello spans segments, and a lost one comes later.

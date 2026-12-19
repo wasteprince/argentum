@@ -190,7 +190,8 @@ pub struct Conn {
     /// The peer the trust checks go by (config::trust_peer) is a proxy whose headers name the
     /// client (`trust`).
     pub trusted: bool,
-    /// That peer is this machine: a local hop, believed for `client-ip-from`.
+    /// The connection is this machine's own (config::is_local): a local hop, believed for
+    /// `client-ip-from`.
     pub local_peer: bool,
     pub sni: Option<String>,
     /// The client's certificate, on a site that asks for one.

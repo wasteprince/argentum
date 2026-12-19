@@ -15,7 +15,8 @@
 //! `bind unix//` (Caddy) does. Those the main config names are written here on their own, in a
 //! block Argentum keeps (between its BEGIN and END lines), and made with the rest.
 //! Options: `proxy_protocol v1|v2` sends the client's address first; `accept_proxy` takes it
-//! from a balancer in front (TCP only); `mode 0660` for a Unix socket's file.
+//! from a balancer in front (TCP only), believed from the config's `proxy-protocol from` and
+//! this machine (ACCEPT_FROM); `mode 0660` for a Unix socket's file.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -40,6 +41,13 @@ pub enum Addr {
 
 /// The port `self` is: Argentum's TLS port, set once it listens.
 pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(443);
+
+/// Whom `accept_proxy` believes a PROXY header from (config::vouches): the networks of the
+/// config's `proxy-protocol from`, and this machine. From anyone else the header is read and
+/// the connection's own address goes on: a relay to a port that trusts it (Argentum's own TLS
+/// port trusts this machine) must not pass on an address it did not check.
+pub static ACCEPT_FROM: std::sync::LazyLock<arc_swap::ArcSwap<Vec<crate::config::Net>>> = std::sync::LazyLock::new(Default::default);
+
 /// Connections passed on now (the stop waits for them, up to stop_grace).
 pub static OPEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -505,7 +513,8 @@ async fn serve(l: Listener, s: Arc<Socket>) {
                     if s.accept_proxy {
                         // HAProxy's accept-proxy: a connection without the header is closed.
                         match crate::proxyproto::read_header(&mut t, crate::tuning::for_streams().proxy_protocol_timeout).await {
-                            Ok(crate::proxyproto::Header::Client(a)) => peer = a,
+                            Ok(crate::proxyproto::Header::Client(a)) if crate::config::vouches(&ACCEPT_FROM.load(), peer.ip()) => peer = a,
+                            Ok(crate::proxyproto::Header::Client(_)) => {}
                             Ok(crate::proxyproto::Header::Local) => {}
                             Ok(crate::proxyproto::Header::Missing) | Err(_) => return,
                         }
