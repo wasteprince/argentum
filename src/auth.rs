@@ -139,19 +139,38 @@ fn key(user: &str, pass: &str) -> (u64, u64) {
 /// logins being checked or waiting.
 struct Fails {
     slots: Box<[AtomicU64]>,
-    keys: RandomState,
+    /// The hash's keys, new at each start; none: fixed ones (the tests').
+    keys: Option<RandomState>,
     epoch: Instant,
 }
 
 /// The table's slots: 512 KB, made at the first login checked.
 const SLOTS: usize = 1 << 16;
 
-/// A second in the slot's 24 bits (194 days, then round again).
-const SECS: u32 = 0xff_ffff;
+/// A slot's word, from the top: the address's tag, its bad logins, its logins being checked, its
+/// logins waiting, the second its minute began.
+const TAG_BITS: u32 = 26;
+const BAD_BITS: u32 = 4;
+const CHECKING_BITS: u32 = 4;
+const WAITING_BITS: u32 = 6;
+const SINCE_BITS: u32 = 24;
+const _: () = assert!(TAG_BITS + BAD_BITS + CHECKING_BITS + WAITING_BITS + SINCE_BITS == 64);
 
-/// A slot: the address's tag (16 bits, never 0, an empty slot's; two addresses are taken for one
-/// only if they share a slot too), its bad logins, its logins being checked, its logins waiting,
-/// the second its minute began.
+const TAG_MAX: u32 = (1 << TAG_BITS) - 1;
+const BAD_MAX: u8 = (1 << BAD_BITS) - 1;
+const CHECKING_MAX: u8 = (1 << CHECKING_BITS) - 1;
+const WAITING_MAX: u8 = (1 << WAITING_BITS) - 1;
+/// A second in the slot's 24 bits (194 days, then round again).
+const SECS: u32 = (1 << SINCE_BITS) - 1;
+
+// The limits fit their fields: no more bad logins are counted than the field holds (it stops at
+// its top), no more are checked than the limit, no more wait than WAITING_PER_ADDRESS.
+const _: () = assert!(FAILS_PER_MINUTE <= BAD_MAX as u32 && FAILS_PER_MINUTE <= CHECKING_MAX as u32);
+const _: () = assert!(WAITING_PER_ADDRESS <= WAITING_MAX);
+
+/// A slot: the address's tag (26 bits, never 0, an empty slot's; two addresses are taken for one
+/// only if they share a slot too: 1 in 67 million), its bad logins, its logins being checked, its
+/// logins waiting, the second its minute began.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Slot {
     tag: u32,
@@ -163,11 +182,22 @@ struct Slot {
 
 impl Slot {
     fn pack(self) -> u64 {
-        ((self.tag as u64 & 0xffff) << 48) | ((self.bad as u64) << 40) | ((self.checking as u64) << 32) | ((self.waiting as u64) << 24) | (self.since & SECS) as u64
+        let mut v = (self.tag & TAG_MAX) as u64;
+        v = (v << BAD_BITS) | (self.bad & BAD_MAX) as u64;
+        v = (v << CHECKING_BITS) | (self.checking & CHECKING_MAX) as u64;
+        v = (v << WAITING_BITS) | (self.waiting & WAITING_MAX) as u64;
+        (v << SINCE_BITS) | (self.since & SECS) as u64
     }
 
     fn unpack(v: u64) -> Slot {
-        Slot { tag: (v >> 48) as u32 & 0xffff, bad: (v >> 40) as u8, checking: (v >> 32) as u8, waiting: (v >> 24) as u8, since: v as u32 & SECS }
+        let since = v as u32 & SECS;
+        let v = v >> SINCE_BITS;
+        let waiting = v as u8 & WAITING_MAX;
+        let v = v >> WAITING_BITS;
+        let checking = v as u8 & CHECKING_MAX;
+        let v = v >> CHECKING_BITS;
+        let bad = v as u8 & BAD_MAX;
+        Slot { tag: (v >> BAD_BITS) as u32 & TAG_MAX, bad, checking, waiting, since }
     }
 
     fn busy(self) -> bool {
@@ -192,7 +222,7 @@ enum Admit {
 
 impl Fails {
     fn new() -> Fails {
-        Fails { slots: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(), keys: RandomState::new(), epoch: Instant::now() }
+        Fails { slots: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(), keys: Some(RandomState::new()), epoch: Instant::now() }
     }
 
     fn now(&self) -> u32 {
@@ -201,13 +231,14 @@ impl Fails {
 
     /// The address's tag and its two slots.
     fn place(&self, ip: IpAddr) -> (u32, usize, usize) {
-        let mut h = self.keys.build_hasher();
+        let mut h = self.keys.as_ref().map_or_else(std::hash::DefaultHasher::new, |k| k.build_hasher());
         match crate::config::canon(ip) {
             IpAddr::V4(a) => (4u8, u32::from(a) as u64).hash(&mut h),
             IpAddr::V6(a) => (6u8, (u128::from(a) >> 64) as u64).hash(&mut h),
         }
         let h = h.finish();
-        (((h >> 48) as u32 & 0xffff).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
+        // The tag from the top bits, the slots from the bottom ones.
+        (((h >> (64 - TAG_BITS)) as u32).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
     }
 
     fn live(&self, since: u32, now: u32) -> bool {
@@ -254,7 +285,7 @@ impl Fails {
     fn failed(&self, ip: IpAddr) {
         loop {
             let Some((i, old, u)) = self.find(ip, self.now()) else { return };
-            let new = Slot { bad: u.bad.saturating_add(1), ..u };
+            let new = Slot { bad: (u.bad + 1).min(BAD_MAX), ..u };
             if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 return;
             }
@@ -303,7 +334,7 @@ impl Fails {
         loop {
             let now = self.now();
             let Some((i, old, u)) = self.find(ip, now).filter(|(_, _, u)| u.checking > 0) else { return };
-            let new = Slot { checking: u.checking - 1, bad: u.bad.saturating_add(bad as u8), ..u };
+            let new = Slot { checking: u.checking - 1, bad: (u.bad + bad as u8).min(BAD_MAX), ..u };
             if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 return;
             }
@@ -864,6 +895,60 @@ mod tests {
         }
         took.sort();
         assert!(took[2] < std::time::Duration::from_millis(20), "an unknown user took {:?}", took[2]);
+    }
+
+    /// A table with fixed keys: the same slots and tags at every run.
+    fn fixed() -> Fails {
+        let mut t = Fails::new();
+        t.keys = None;
+        t
+    }
+
+    fn net(i: u32) -> IpAddr {
+        IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 1))
+    }
+
+    /// Every field of a slot comes back as it went, at its top, alone and all at once; the bad
+    /// logins counted stop at their field's top.
+    #[test]
+    fn a_slot_keeps_every_field_at_its_top() {
+        let top = Slot { tag: TAG_MAX, bad: BAD_MAX, checking: CHECKING_MAX, waiting: WAITING_MAX, since: SECS };
+        assert_eq!(top.pack(), u64::MAX);
+        assert_eq!(Slot::unpack(top.pack()), top);
+        let zero = Slot { tag: 0, bad: 0, checking: 0, waiting: 0, since: 0 };
+        for one in [Slot { tag: TAG_MAX, ..zero }, Slot { bad: BAD_MAX, ..zero }, Slot { checking: CHECKING_MAX, ..zero }, Slot { waiting: WAITING_MAX, ..zero }, Slot { since: SECS, ..zero }] {
+            assert_eq!(Slot::unpack(one.pack()), one);
+        }
+        let t = fixed();
+        let ip = net(7);
+        for _ in 0..3 * BAD_MAX {
+            t.failed(ip);
+        }
+        let (tag, a, b) = t.place(ip);
+        let mine = [a, b].map(|i| Slot::unpack(t.slots[i].load(Ordering::Relaxed))).into_iter().find(|u| u.tag == tag).unwrap();
+        assert_eq!((mine.bad, mine.checking, mine.waiting), (BAD_MAX, 0, 0));
+        assert!(t.throttled(ip));
+    }
+
+    /// An address that shares a slot with a locked one is not taken for it: with the table full of
+    /// locked addresses, a million fresh ones are none of them throttled (with a 16-bit tag some
+    /// 18 would be expected, with this one 0.02).
+    #[test]
+    fn a_locked_address_locks_no_other() {
+        let t = fixed();
+        let locked = 40_000;
+        for i in 0..locked {
+            for _ in 0..FAILS_PER_MINUTE {
+                t.failed(net(i));
+            }
+        }
+        let full = t.slots.iter().filter(|v| Slot::unpack(v.load(Ordering::Relaxed)).bad as u32 >= FAILS_PER_MINUTE).count();
+        let fresh = 1_000_000;
+        let wrong = (locked..locked + fresh).filter(|&i| t.throttled(net(i))).count();
+        // Each fresh address looks at two slots, `full` of them locked, each a tag of TAG_BITS.
+        let expected = fresh as f64 * 2.0 * full as f64 / SLOTS as f64 / (1u64 << TAG_BITS) as f64;
+        assert!(expected < 0.1, "{expected}");
+        assert_eq!(wrong, 0, "{wrong} of {fresh} fresh addresses throttled, {expected:.3} expected");
     }
 
     /// Bad logins from ever new addresses (a malformed login costs no hash): the table stays its
