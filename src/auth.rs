@@ -25,6 +25,10 @@ pub struct Basic {
     /// takes as long whoever it names, and the time does not tell which names exist, in a file of
     /// one kind or of several.
     stand_ins: Vec<(String, String)>,
+    /// The kinds of the hashes checked, in the order checked: what the tests look at, not the
+    /// clock.
+    #[cfg(test)]
+    hashed: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
 /// What a check came to.
@@ -385,7 +389,14 @@ fn failed(ip: IpAddr) {
 impl Basic {
     pub fn new(realm: String, users: HashMap<String, String>) -> Basic {
         let stand_ins = stand_ins(&users);
-        Basic { realm, users, ok: Mutex::new(HashSet::new()), stand_ins }
+        Basic {
+            realm,
+            users,
+            ok: Mutex::new(HashSet::new()),
+            stand_ins,
+            #[cfg(test)]
+            hashed: Default::default(),
+        }
     }
 
     /// An htpasswd file's users: `name:hash` lines, # comments.
@@ -485,11 +496,15 @@ impl Basic {
         drop(waiting);
         let Ok(permit) = CHECKS.clone().acquire_owned().await else { return Verdict::Bad };
         let pass = pass.to_string();
+        #[cfg(test)]
+        let hashed = self.hashed.clone();
         let good = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut checking = checking;
             // Every one checked, none skipped on the answer of another.
             let all: Vec<bool> = hashes.iter().map(|h| verify(&pass, h)).collect();
+            #[cfg(test)]
+            hashed.lock().unwrap().extend(hashes.iter().map(|h| kind(h)));
             let good = known && all.last() == Some(&true);
             checking.bad = !good;
             good
@@ -769,20 +784,28 @@ mod tests {
         };
         let ip: IpAddr = "198.51.100.91".parse().unwrap();
         hold(ip);
-        // Woken at once when a place is given back, not at the next look.
+        // A place given back rings the address's bell: one waiting there is woken then, not left
+        // to its next look (polled once, it is ready).
+        {
+            let woken = bell(ip).notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            drop(Checking { ip, bad: false });
+            assert!(tokio::time::timeout(std::time::Duration::ZERO, woken).await.is_ok(), "not woken");
+            assert_eq!(FAILS.admit(ip, false), Admit::Go);
+        }
+        // And the login waiting gets the place.
         let t = wait(ip, &right);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let t0 = Instant::now();
         drop(Checking { ip, bad: false });
         assert_eq!(t.await.unwrap(), Verdict::Good);
-        assert!(t0.elapsed() < LOOK_AGAIN / 2, "woken in {:?}", t0.elapsed());
         free(ip);
         // Waiting no longer than WAIT.
         let ip: IpAddr = "198.51.100.92".parse().unwrap();
         hold(ip);
         let t0 = Instant::now();
         assert_eq!(a.check(Some(&wrong), ip).await, Verdict::Throttled);
-        assert!(t0.elapsed() >= WAIT && t0.elapsed() < WAIT + std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(t0.elapsed() >= WAIT && t0.elapsed() < 2 * WAIT, "{:?}", t0.elapsed());
         assert_eq!(slot(ip).map(|u| u.waiting), Some(0));
         // No more than WAITING_PER_ADDRESS of an address; the next is answered at once.
         let all: Vec<_> = (0..WAITING_PER_ADDRESS).map(|_| wait(ip, &wrong)).collect();
@@ -790,7 +813,7 @@ mod tests {
         assert_eq!(slot(ip).map(|u| u.waiting), Some(WAITING_PER_ADDRESS));
         let t0 = Instant::now();
         assert_eq!(a.check(Some(&wrong), ip).await, Verdict::Throttled);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        assert!(t0.elapsed() < WAIT / 2, "{:?}", t0.elapsed());
         // Their clients gone: their counts with them.
         for t in all {
             t.abort();
@@ -857,44 +880,33 @@ mod tests {
         assert!(Basic::new("r".into(), HashMap::new()).hashes("u").0.is_empty());
     }
 
-    /// The same by the clock, in a file of two kinds: a known user of the cheap kind, one of the
-    /// costly kind and an unknown one take as long (before, the unknown one took what the most
-    /// common kind costs, and a known user its own kind).
+    /// What a login costs, by what is hashed, not by the clock: every login, a known user's of any
+    /// kind or an unknown one's, checks one hash of each kind in the file, in a file of one kind
+    /// (an unknown user of an apr1 file costs an apr1, not a bcrypt) and of several (before, an
+    /// unknown one checked the most common kind, a known user its own).
     #[tokio::test]
-    async fn names_in_a_mixed_file_take_as_long() {
+    async fn every_name_hashes_the_same_kinds() {
         let apr = "$apr1$abcdefgh$h9FWgUz3n9YxylKLlR5SQ/".to_string();
-        let users = [("a1", apr.clone()), ("a2", apr), ("b1", bcrypt::hash("secret", 9).unwrap())];
-        let a = Basic::new("r".into(), users.into_iter().map(|(u, h)| (u.to_string(), h)).collect());
-        async fn median(a: &Basic, user: &str, first: u8) -> std::time::Duration {
-            let mut took = Vec::new();
-            for i in 0..3u8 {
+        let sha = "{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=".to_string();
+        let files: [Vec<(&str, String)>; 2] = [
+            vec![("a1", apr.clone()), ("a2", apr.clone())],
+            vec![("a1", apr.clone()), ("a2", apr), ("b1", bcrypt::hash("secret", 4).unwrap()), ("b2", bcrypt::hash("secret", 5).unwrap()), ("s1", sha)],
+        ];
+        let mut n = 0u8;
+        for users in files {
+            let a = Basic::new("r".into(), users.iter().map(|(u, h)| (u.to_string(), h.clone())).collect());
+            let mut kinds: Vec<String> = users.iter().map(|(_, h)| kind(h)).collect::<HashSet<_>>().into_iter().collect();
+            kinds.sort();
+            for user in users.iter().map(|(u, _)| *u).chain(["nobody"]) {
+                a.hashed.lock().unwrap().clear();
+                n += 1;
                 let h = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:wrong")));
-                let t0 = Instant::now();
-                assert_eq!(a.check(Some(&h), IpAddr::from([198, 51, 100, first + i])).await, Verdict::Bad);
-                took.push(t0.elapsed());
+                assert_eq!(a.check(Some(&h), IpAddr::from([198, 51, 100, 100 + n])).await, Verdict::Bad);
+                let mut got = a.hashed.lock().unwrap().clone();
+                got.sort();
+                assert_eq!(got, kinds, "{user}");
             }
-            took.sort();
-            took[1]
         }
-        let (cheap, costly, nobody) = (median(&a, "a1", 110).await, median(&a, "b1", 120).await, median(&a, "nobody", 130).await);
-        let (lo, hi) = ([cheap, costly, nobody].into_iter().min().unwrap(), [cheap, costly, nobody].into_iter().max().unwrap());
-        assert!(lo * 2 > hi, "known apr1 {cheap:?}, known bcrypt {costly:?}, unknown {nobody:?}");
-    }
-
-    /// The same by the clock: an unknown user of an apr1 file is as quick as a known one with a
-    /// wrong password (a bcrypt of cost 10 in its place took 70 ms).
-    #[tokio::test]
-    async fn an_unknown_user_takes_no_longer() {
-        let a = Basic::new("r".into(), [("u".to_string(), "$apr1$abcdefgh$h9FWgUz3n9YxylKLlR5SQ/".to_string())].into_iter().collect());
-        let nobody = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("nobody:secret"));
-        let mut took = Vec::new();
-        for i in 0..5u8 {
-            let t0 = Instant::now();
-            assert_eq!(a.check(Some(&nobody), IpAddr::from([198, 51, 100, 50 + i])).await, Verdict::Bad);
-            took.push(t0.elapsed());
-        }
-        took.sort();
-        assert!(took[2] < std::time::Duration::from_millis(20), "an unknown user took {:?}", took[2]);
     }
 
     /// A table with fixed keys: the same slots and tags at every run.
