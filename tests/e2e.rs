@@ -3220,7 +3220,9 @@ async fn h3_headers_coming_at_the_idle_end_are_answered() {
 /// A request written as it is over TLS with this SNI: the status line and the body.
 async fn tls_raw(port: u16, sni: &str, req: &[u8]) -> (String, String) {
     let mut t = tls(port, sni, "http/1.1", b"").await.unwrap();
-    t.write_all(req).await.unwrap();
+    // A server may answer before the whole request is in (413 for a body too large) and close:
+    // what it answered is read all the same.
+    let _ = t.write_all(req).await;
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
     let text = String::from_utf8_lossy(&out).into_owned();
