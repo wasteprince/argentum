@@ -19,6 +19,10 @@ pub struct Basic {
     /// Logins already checked and good (a bcrypt check costs milliseconds), by a keyed hash of
     /// user and password: no password is kept in memory as it is.
     ok: Mutex<HashSet<(u64, u64)>>,
+    /// What an unknown user's password is checked against (the answer thrown away): one of the
+    /// users' own hashes, of the kind (scheme and cost) most of them are, so that an unknown user
+    /// takes as long as a known one and the time does not tell which names exist.
+    stand_in: Option<String>,
 }
 
 /// What a check came to.
@@ -44,8 +48,42 @@ static CHECKS: std::sync::LazyLock<tokio::sync::Semaphore> =
 /// The keys of the cache's hash, new at each start.
 static KEYS: std::sync::LazyLock<(RandomState, RandomState)> = std::sync::LazyLock::new(|| (RandomState::new(), RandomState::new()));
 
-/// A bcrypt hash of nothing anyone knows: an unknown user costs what a known one does.
-const DUMMY: &str = "$2y$10$ACyL6WhouauLoxp1AwZHW..UOxvbLKxBrSEFInf.R.aroSxRrlf4y";
+/// What a hash costs to check: its scheme and, where it has one, its cost or rounds (`$2$10`,
+/// `$apr1`, `$6$rounds=5000`, `{SHA}`); Caddy's bcrypt in base64 as bcrypt.
+fn kind(hash: &str) -> String {
+    if let Some(end) = hash.strip_prefix('{').and_then(|h| h.find('}')) {
+        return hash[..end + 2].to_string();
+    }
+    if hash.starts_with('$') {
+        let f: Vec<&str> = hash.splitn(4, '$').collect();
+        let scheme = f.get(1).copied().unwrap_or("");
+        let second = f.get(2).copied().unwrap_or("");
+        return match scheme {
+            s if s.starts_with('2') => format!("$2${second}"),
+            "5" | "6" if second.starts_with("rounds=") => format!("${scheme}${second}"),
+            _ => format!("${scheme}"),
+        };
+    }
+    match base64::engine::general_purpose::STANDARD.decode(hash).ok().and_then(|d| String::from_utf8(d).ok()) {
+        Some(h) if h.starts_with("$2") => kind(&h),
+        _ => String::new(),
+    }
+}
+
+/// The stand-in for unknown users: a hash of the kind most users' are, the first such user's by
+/// name.
+fn stand_in(users: &HashMap<String, String>) -> Option<String> {
+    let mut by_kind: HashMap<String, (usize, &str, &str)> = HashMap::new();
+    for (u, h) in users {
+        let e = by_kind.entry(kind(h)).or_insert((0, u.as_str(), h.as_str()));
+        e.0 += 1;
+        if u.as_str() < e.1 {
+            e.1 = u.as_str();
+            e.2 = h.as_str();
+        }
+    }
+    by_kind.into_values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1))).map(|(_, _, h)| h.to_string())
+}
 
 fn key(user: &str, pass: &str) -> (u64, u64) {
     let h = |s: &RandomState| {
@@ -152,7 +190,8 @@ fn failed(ip: IpAddr) {
 
 impl Basic {
     pub fn new(realm: String, users: HashMap<String, String>) -> Basic {
-        Basic { realm, users, ok: Mutex::new(HashSet::new()) }
+        let stand_in = stand_in(&users);
+        Basic { realm, users, ok: Mutex::new(HashSet::new()), stand_in }
     }
 
     /// An htpasswd file's users: `name:hash` lines, # comments.
@@ -189,7 +228,10 @@ impl Basic {
             return Verdict::Good;
         }
         let known = self.users.get(user);
-        let hash = known.cloned().unwrap_or_else(|| DUMMY.to_string());
+        let Some(hash) = known.or(self.stand_in.as_ref()).cloned() else {
+            failed(ip);
+            return Verdict::Bad;
+        };
         let pass = pass.to_string();
         let good = match CHECKS.acquire().await {
             Ok(_permit) => tokio::task::spawn_blocking(move || verify(&pass, &hash)).await.unwrap_or(false),
@@ -336,7 +378,6 @@ mod tests {
         let b = bcrypt::hash("secret", 4).unwrap();
         assert!(verify("secret", &b) && !verify("x", &b));
         assert!(verify("secret", &base64::engine::general_purpose::STANDARD.encode(&b)));
-        assert!(!verify("secret", DUMMY) && bcrypt::verify("secret", DUMMY).is_ok(), "DUMMY must be a real bcrypt hash");
     }
 
     #[tokio::test]
@@ -359,6 +400,41 @@ mod tests {
         }
         assert_eq!(a.check(Some(&h), them).await, Verdict::Throttled);
         assert_eq!(a.check(Some(&h), me).await, Verdict::Good);
+    }
+
+    /// An unknown user is checked against a hash of the kind the users' are: as long as a known
+    /// one, whatever the file's scheme and cost.
+    #[test]
+    fn an_unknown_user_costs_what_a_known_one_does() {
+        let users = |hs: &[&str]| hs.iter().enumerate().map(|(i, h)| (format!("u{i}"), h.to_string())).collect::<HashMap<_, _>>();
+        let apr = "$apr1$abcdefgh$h9FWgUz3n9YxylKLlR5SQ/";
+        let b5 = bcrypt::hash("secret", 5).unwrap();
+        let b6 = bcrypt::hash("secret", 6).unwrap();
+        assert_eq!(kind(apr), "$apr1");
+        assert_eq!(kind(&b5), "$2$05");
+        assert_eq!(kind(&base64::engine::general_purpose::STANDARD.encode(&b5)), "$2$05");
+        assert_eq!(kind("$6$rounds=9000$salt$x"), "$6$rounds=9000");
+        assert_eq!(kind("{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ="), "{SHA}");
+        assert_eq!(stand_in(&users(&[apr])).as_deref(), Some(apr));
+        assert_eq!(stand_in(&users(&[&b5, apr, &b5])).as_deref().map(kind), Some("$2$05".to_string()));
+        assert_eq!(stand_in(&users(&[&b6, &b5, apr])).as_deref(), Some(b6.as_str()), "a tie: the first user's by name");
+        assert_eq!(stand_in(&HashMap::new()), None);
+    }
+
+    /// The same by the clock: an unknown user of an apr1 file is as quick as a known one with a
+    /// wrong password (a bcrypt of cost 10 in its place took 70 ms).
+    #[tokio::test]
+    async fn an_unknown_user_takes_no_longer() {
+        let a = Basic::new("r".into(), [("u".to_string(), "$apr1$abcdefgh$h9FWgUz3n9YxylKLlR5SQ/".to_string())].into_iter().collect());
+        let nobody = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("nobody:secret"));
+        let mut took = Vec::new();
+        for i in 0..5u8 {
+            let t0 = Instant::now();
+            assert_eq!(a.check(Some(&nobody), IpAddr::from([198, 51, 100, 50 + i])).await, Verdict::Bad);
+            took.push(t0.elapsed());
+        }
+        took.sort();
+        assert!(took[2] < std::time::Duration::from_millis(20), "an unknown user took {:?}", took[2]);
     }
 
     /// Bad logins from ever new addresses (a malformed login costs no hash): the table stays its
