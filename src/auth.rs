@@ -32,8 +32,11 @@ pub struct Basic {
 pub enum Verdict {
     Good,
     Bad,
-    /// Too many bad ones from this address just now: 429, no hash checked.
+    /// Too many bad ones from this address just now, or too many of its logins waiting, or one
+    /// waited too long: 429, no hash checked.
     Throttled,
+    /// Too many logins waiting, of all addresses: 503, no hash checked.
+    Busy,
 }
 
 /// Bad logins an address may have in a minute before it waits.
@@ -42,9 +45,33 @@ const FAILS_PER_MINUTE: u32 = 10;
 /// Bad logins by address.
 static FAILS: std::sync::LazyLock<Fails> = std::sync::LazyLock::new(Fails::new);
 
-/// Woken when a login's check ends: the logins that wait for a place among their address's
-/// (Fails::admit) look again.
-static SETTLED: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// Logins of an address that may wait for a place among its logins being checked, beside the ten
+/// that may be checked: a client's parallel logins after a restart, with nothing remembered yet.
+const WAITING_PER_ADDRESS: u8 = 32;
+
+/// Logins that may wait, of all addresses: two clients' parallel logins. Each keeps its
+/// connection, some 35 KB: 64 cost about 2 MB, next to the 50 to 100 MB a flood of bad logins from
+/// many addresses costs in the checks it queues anyway.
+const WAITING_AT_ALL: usize = 64;
+
+/// How long a login may wait for a place.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A waiting login looks again this often, woken or not (one woken for another address of its
+/// bell, or for a place another took first, does not leave the rightful one asleep for long).
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Logins waiting now, of all addresses.
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bells: a login's check that ends wakes one login waiting at its address's bell, not every
+/// waiting one.
+const BELLS: usize = 1024;
+static BELLS_OF: std::sync::LazyLock<Box<[tokio::sync::Notify]>> = std::sync::LazyLock::new(|| (0..BELLS).map(|_| tokio::sync::Notify::new()).collect());
+
+fn bell(ip: IpAddr) -> &'static tokio::sync::Notify {
+    &BELLS_OF[FAILS.place(ip).1 % BELLS]
+}
 
 /// The hash checks running at once: as many as there are cores, so that a flood of bad passwords
 /// waits its turn instead of taking every thread from the other sites and the tunnels. A check
@@ -102,14 +129,14 @@ fn key(user: &str, pass: &str) -> (u64, u64) {
     (h(&KEYS.0), h(&KEYS.1))
 }
 
-/// Bad logins by address, and its logins whose hash is being checked, in a table of a fixed size:
-/// a slot is one word, an address's tag, its bad logins, its logins being checked and the second
-/// its minute began. A flood of new addresses (a malformed login costs no hash) takes no more
+/// Bad logins by address, its logins whose hash is being checked and those waiting for that, in a
+/// table of a fixed size: a slot is one word, an address's tag, its bad logins, its logins being
+/// checked, its logins waiting and the second its minute began. A flood of new addresses (a malformed login costs no hash) takes no more
 /// memory and costs two loads and a compare-and-swap each, with no lock and no scan; an IPv6
 /// client counts by its /64, the least a host has to itself. Two slots an address may take: a new
 /// one goes to a free or expired slot of the two, else over the one with fewer bad logins, so a
 /// flood of addresses tried once does not push out one that tried ten times; never over one with
-/// logins being checked.
+/// logins being checked or waiting.
 struct Fails {
     slots: Box<[AtomicU64]>,
     keys: RandomState,
@@ -122,23 +149,29 @@ const SLOTS: usize = 1 << 16;
 /// A second in the slot's 24 bits (194 days, then round again).
 const SECS: u32 = 0xff_ffff;
 
-/// A slot: the address's tag (24 bits, never 0, an empty slot's), its bad logins, its logins being
-/// checked, the second its minute began.
+/// A slot: the address's tag (16 bits, never 0, an empty slot's; two addresses are taken for one
+/// only if they share a slot too), its bad logins, its logins being checked, its logins waiting,
+/// the second its minute began.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Slot {
     tag: u32,
     bad: u8,
     checking: u8,
+    waiting: u8,
     since: u32,
 }
 
 impl Slot {
     fn pack(self) -> u64 {
-        ((self.tag as u64 & 0xff_ffff) << 40) | ((self.bad as u64) << 32) | ((self.checking as u64) << 24) | (self.since & SECS) as u64
+        ((self.tag as u64 & 0xffff) << 48) | ((self.bad as u64) << 40) | ((self.checking as u64) << 32) | ((self.waiting as u64) << 24) | (self.since & SECS) as u64
     }
 
     fn unpack(v: u64) -> Slot {
-        Slot { tag: (v >> 40) as u32 & 0xff_ffff, bad: (v >> 32) as u8, checking: (v >> 24) as u8, since: v as u32 & SECS }
+        Slot { tag: (v >> 48) as u32 & 0xffff, bad: (v >> 40) as u8, checking: (v >> 32) as u8, waiting: (v >> 24) as u8, since: v as u32 & SECS }
+    }
+
+    fn busy(self) -> bool {
+        self.checking > 0 || self.waiting > 0
     }
 }
 
@@ -146,10 +179,15 @@ impl Slot {
 #[derive(Debug, PartialEq)]
 enum Admit {
     Go,
-    /// Its address's bad logins and those being checked make the limit: once one of them is done.
+    /// Its address's bad logins and those being checked make the limit: it waits (counted among
+    /// its address's waiting) for one of them to be done.
     Wait,
     /// Its address has had as many bad logins as the limit this minute.
     Throttled,
+    /// As many of its address's logins wait already.
+    Full,
+    /// Both its slots are taken by other addresses' logins being checked or waiting.
+    Busy,
 }
 
 impl Fails {
@@ -169,7 +207,7 @@ impl Fails {
             IpAddr::V6(a) => (6u8, (u128::from(a) >> 64) as u64).hash(&mut h),
         }
         let h = h.finish();
-        (((h >> 40) as u32 & 0xff_ffff).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
+        (((h >> 48) as u32 & 0xffff).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
     }
 
     fn live(&self, since: u32, now: u32) -> bool {
@@ -183,17 +221,17 @@ impl Fails {
         let (tag, a, b) = self.place(ip);
         let (va, vb) = (self.slots[a].load(Ordering::Relaxed), self.slots[b].load(Ordering::Relaxed));
         let (ua, ub) = (Slot::unpack(va), Slot::unpack(vb));
-        let mine = |u: Slot| u.tag == tag && (self.live(u.since, now) || u.checking > 0);
-        let fresh = Slot { tag, bad: 0, checking: 0, since: now };
-        let own = |i: usize, v: u64, u: Slot| Some((i, v, if self.live(u.since, now) { u } else { Slot { checking: u.checking, ..fresh } }));
+        let mine = |u: Slot| u.tag == tag && (self.live(u.since, now) || u.busy());
+        let fresh = Slot { tag, bad: 0, checking: 0, waiting: 0, since: now };
+        let own = |i: usize, v: u64, u: Slot| Some((i, v, if self.live(u.since, now) { u } else { Slot { checking: u.checking, waiting: u.waiting, ..fresh } }));
         if mine(ua) {
             return own(a, va, ua);
         }
         if mine(ub) {
             return own(b, vb, ub);
         }
-        let free = |u: Slot| u.tag == 0 || (!self.live(u.since, now) && u.checking == 0);
-        match (free(ua) || ua.checking == 0, free(ub) || ub.checking == 0) {
+        let free = |u: Slot| u.tag == 0 || (!self.live(u.since, now) && !u.busy());
+        match (free(ua) || !ua.busy(), free(ub) || !ub.busy()) {
             (false, false) => None,
             (true, false) => Some((a, va, fresh)),
             (false, true) => Some((b, vb, fresh)),
@@ -226,18 +264,36 @@ impl Fails {
     /// A place for a login's check among its address's: while its bad logins and those being
     /// checked are fewer than the limit. So a burst of bad logins at once gets no more than the
     /// limit's hashes checked, and a login waits only for others to be done, never for nothing.
-    fn admit(&self, ip: IpAddr) -> Admit {
+    /// One that has to wait is counted among its address's waiting (`waiting`: it is already),
+    /// up to WAITING_PER_ADDRESS; one that goes from waiting leaves their count.
+    fn admit(&self, ip: IpAddr, waiting: bool) -> Admit {
         loop {
-            let Some((i, old, u)) = self.find(ip, self.now()) else { return Admit::Wait };
+            let Some((i, old, u)) = self.find(ip, self.now()) else { return Admit::Busy };
             if u.bad as u32 >= FAILS_PER_MINUTE {
                 return Admit::Throttled;
             }
-            if u.bad as u32 + u.checking as u32 >= FAILS_PER_MINUTE {
+            let new = if (u.bad as u32 + u.checking as u32) < FAILS_PER_MINUTE {
+                Slot { checking: u.checking + 1, waiting: u.waiting.saturating_sub(waiting as u8), ..u }
+            } else if waiting {
                 return Admit::Wait;
-            }
-            let new = Slot { checking: u.checking + 1, ..u };
+            } else if u.waiting >= WAITING_PER_ADDRESS {
+                return Admit::Full;
+            } else {
+                Slot { waiting: u.waiting + 1, ..u }
+            };
             if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                return Admit::Go;
+                return if new.checking > u.checking { Admit::Go } else { Admit::Wait };
+            }
+        }
+    }
+
+    /// A login that waited and goes without a place: out of its address's waiting.
+    fn unwait(&self, ip: IpAddr) {
+        loop {
+            let Some((i, old, u)) = self.find(ip, self.now()).filter(|(_, _, u)| u.waiting > 0) else { return };
+            let new = Slot { waiting: u.waiting - 1, ..u };
+            if self.slots[i].compare_exchange(old, new.pack(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return;
             }
         }
     }
@@ -266,7 +322,24 @@ struct Checking {
 impl Drop for Checking {
     fn drop(&mut self) {
         FAILS.settle(self.ip, self.bad);
-        SETTLED.notify_waiters();
+        // A place free (or one more bad login): one login waiting at the bell looks again.
+        bell(self.ip).notify_one();
+    }
+}
+
+/// A login waiting for a place: counted among its address's waiting (till it gets its place) and
+/// among all, and out of both when it goes, with its place, its answer, or its client.
+struct Waiting {
+    ip: IpAddr,
+    in_slot: bool,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if self.in_slot {
+            FAILS.unwait(self.ip);
+        }
+        WAITING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -335,17 +408,50 @@ impl Basic {
         // A place among the address's logins being checked: while its bad ones this minute and
         // those being checked are fewer than the limit, else once one of those is done. A burst of
         // bad logins gets no more hashes checked than the limit; a good login is never refused
-        // for others still being checked, only for bad ones.
+        // for others still being checked, only for bad ones, or for waiting too long or among too
+        // many others waiting. A check that ends wakes one waiting login at its address's bell;
+        // registered before it looks, none is missed.
+        let bell = bell(ip);
+        let until = tokio::time::Instant::now() + WAIT;
+        let mut waiting: Option<Waiting> = None;
         let checking = loop {
-            let settled = SETTLED.notified();
-            tokio::pin!(settled);
-            settled.as_mut().enable();
-            match FAILS.admit(ip) {
-                Admit::Go => break Checking { ip, bad: false },
-                Admit::Throttled => return Verdict::Throttled,
-                Admit::Wait => settled.await,
+            let woken = bell.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            match FAILS.admit(ip, waiting.is_some()) {
+                Admit::Go => {
+                    if let Some(w) = waiting.as_mut() {
+                        w.in_slot = false;
+                    }
+                    break Checking { ip, bad: false };
+                }
+                Admit::Throttled => {
+                    // Woken to learn it: the next one waiting learns it too.
+                    if waiting.is_some() {
+                        bell.notify_one();
+                    }
+                    return Verdict::Throttled;
+                }
+                Admit::Full => return Verdict::Throttled,
+                Admit::Busy => return Verdict::Busy,
+                Admit::Wait => {
+                    if waiting.is_none() {
+                        let before = WAITING.fetch_add(1, Ordering::Relaxed);
+                        let w = Waiting { ip, in_slot: true };
+                        if before >= WAITING_AT_ALL {
+                            return Verdict::Busy;
+                        }
+                        waiting = Some(w);
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= until {
+                        return Verdict::Throttled;
+                    }
+                    let _ = tokio::time::timeout_at(until.min(now + LOOK_AGAIN), woken).await;
+                }
             }
         };
+        drop(waiting);
         let Ok(permit) = CHECKS.clone().acquire_owned().await else { return Verdict::Bad };
         let pass = pass.to_string();
         let good = tokio::task::spawn_blocking(move || {
@@ -488,6 +594,9 @@ pub fn md5_crypt(pw: &[u8], salt: &[u8], magic: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The tests whose logins wait: one at a time, as they count the waiting of all addresses.
+    static WAITERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn htpasswd_hashes() {
         // `htpasswd -nbm u secret`, `openssl passwd -1 -salt abcdefgh secret`, `htpasswd -nbs u secret`.
@@ -528,6 +637,7 @@ mod tests {
     /// waits too (200 at once had 199 checked and the right one let in).
     #[tokio::test]
     async fn a_burst_does_not_outrun_the_limit() {
+        let _one = WAITERS.lock().await;
         let a = std::sync::Arc::new(Basic::new("r".into(), [("u".to_string(), bcrypt::hash("secret", 4).unwrap())].into_iter().collect()));
         let ip: IpAddr = "198.51.100.77".parse().unwrap();
         let login = |p: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("u:{p}")));
@@ -562,6 +672,7 @@ mod tests {
     /// login counts though its client goes away once its hash is being checked.
     #[tokio::test]
     async fn right_passwords_wait_only_for_bad_ones() {
+        let _one = WAITERS.lock().await;
         let login = |p: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("u:{p}")));
         async fn burst(a: &std::sync::Arc<Basic>, ip: IpAddr, n: usize, right: &[usize]) -> Vec<Verdict> {
             let all: Vec<_> = (0..n)
@@ -601,6 +712,85 @@ mod tests {
             let _ = tokio::time::timeout(gone, slow.check(Some(&login("nope")), them)).await;
         }
         assert_eq!(slow.check(Some(&login("secret")), them).await, Verdict::Throttled, "bad ones gone uncounted");
+    }
+
+    /// Waiting logins: a check that ends wakes one at once; no more than WAITING_PER_ADDRESS of an
+    /// address (429 at once past that) and WAITING_AT_ALL of all (503); none longer than WAIT
+    /// (429); and one whose client goes leaves no count.
+    #[tokio::test]
+    async fn waiting_has_caps_and_an_end() {
+        let _one = WAITERS.lock().await;
+        let a = std::sync::Arc::new(Basic::new("r".into(), [("u".to_string(), bcrypt::hash("secret", 4).unwrap())].into_iter().collect()));
+        let right = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:secret"));
+        // After the first, a wrong password: the right one is remembered and waits for nothing.
+        let wrong = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:nope"));
+        // The address's ten places taken, by checks that never end till the test says.
+        let hold = |ip: IpAddr| {
+            for _ in 0..FAILS_PER_MINUTE {
+                assert_eq!(FAILS.admit(ip, false), Admit::Go);
+            }
+        };
+        let free = |ip: IpAddr| (0..FAILS_PER_MINUTE).for_each(|_| drop(Checking { ip, bad: false }));
+        let slot = |ip: IpAddr| [FAILS.place(ip).1, FAILS.place(ip).2].map(|i| Slot::unpack(FAILS.slots[i].load(Ordering::Relaxed))).into_iter().find(|u| u.tag == FAILS.place(ip).0);
+        let wait = |ip: IpAddr, h: &String| {
+            let (a, h) = (a.clone(), h.clone());
+            tokio::spawn(async move { a.check(Some(&h), ip).await })
+        };
+        let ip: IpAddr = "198.51.100.91".parse().unwrap();
+        hold(ip);
+        // Woken at once when a place is given back, not at the next look.
+        let t = wait(ip, &right);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let t0 = Instant::now();
+        drop(Checking { ip, bad: false });
+        assert_eq!(t.await.unwrap(), Verdict::Good);
+        assert!(t0.elapsed() < LOOK_AGAIN / 2, "woken in {:?}", t0.elapsed());
+        free(ip);
+        // Waiting no longer than WAIT.
+        let ip: IpAddr = "198.51.100.92".parse().unwrap();
+        hold(ip);
+        let t0 = Instant::now();
+        assert_eq!(a.check(Some(&wrong), ip).await, Verdict::Throttled);
+        assert!(t0.elapsed() >= WAIT && t0.elapsed() < WAIT + std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_eq!(slot(ip).map(|u| u.waiting), Some(0));
+        // No more than WAITING_PER_ADDRESS of an address; the next is answered at once.
+        let all: Vec<_> = (0..WAITING_PER_ADDRESS).map(|_| wait(ip, &wrong)).collect();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(slot(ip).map(|u| u.waiting), Some(WAITING_PER_ADDRESS));
+        let t0 = Instant::now();
+        assert_eq!(a.check(Some(&wrong), ip).await, Verdict::Throttled);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        // Their clients gone: their counts with them.
+        for t in all {
+            t.abort();
+            let _ = t.await;
+        }
+        assert_eq!(slot(ip).map(|u| u.waiting), Some(0));
+        assert_eq!(WAITING.load(Ordering::Relaxed), 0);
+        free(ip);
+        // No more than WAITING_AT_ALL of all addresses: the rest 503 at once.
+        let n = WAITING_AT_ALL / WAITING_PER_ADDRESS as usize + 1;
+        let ips: Vec<IpAddr> = (0..n).map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0x77, i as u16, 0, 0, 0, 1))).collect();
+        let mut all = Vec::new();
+        for &ip in &ips {
+            hold(ip);
+            all.extend((0..WAITING_PER_ADDRESS).map(|_| wait(ip, &wrong)));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(WAITING.load(Ordering::Relaxed), WAITING_AT_ALL);
+        let mut busy = 0;
+        for t in all {
+            if t.is_finished() {
+                assert_eq!(t.await.unwrap(), Verdict::Busy);
+                busy += 1;
+            } else {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+        assert_eq!(busy, n * WAITING_PER_ADDRESS as usize - WAITING_AT_ALL);
+        assert_eq!(WAITING.load(Ordering::Relaxed), 0);
+        ips.iter().for_each(|&ip| free(ip));
     }
 
     /// Every login is checked against one hash of each kind in the file, its user's own for its

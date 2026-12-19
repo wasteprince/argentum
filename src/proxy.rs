@@ -891,6 +891,10 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                         crate::log::error("auth", &format!("too many failed logins, client: {ip}"));
                         break Act::Answer(own(StatusCode::TOO_MANY_REQUESTS));
                     }
+                    if v == crate::auth::Verdict::Busy {
+                        crate::log::error("auth", &format!("too many logins waiting, client: {ip}"));
+                        break Act::Answer(own(StatusCode::SERVICE_UNAVAILABLE));
+                    }
                     if v != crate::auth::Verdict::Good {
                         let mut r = own(StatusCode::UNAUTHORIZED);
                         if let Ok(h) = HeaderValue::from_str(&format!("Basic realm=\"{}\"", a.realm)) {
