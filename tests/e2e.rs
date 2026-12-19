@@ -1811,12 +1811,24 @@ async fn cache() {
                     let n = h2.fetch_add(1, Ordering::SeqCst) + 1;
                     let bad = s2.load(Ordering::SeqCst);
                     async move {
+                        let ae = req.headers().get("accept-encoding").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
                         let mut r = Response::new(Full::new(Bytes::from(format!("n={n} {}", req.uri().path()))));
                         if bad {
                             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
                         }
                         if req.uri().path() == "/cookie" {
                             r.headers_mut().insert("set-cookie", "a=1".parse().unwrap());
+                        }
+                        // A gzip backend's answer, by Accept-Encoding (named, not encoded).
+                        if req.uri().path() == "/enc" {
+                            *r.body_mut() = Full::new(Bytes::from(format!("n={n} ae={ae}")));
+                            r.headers_mut().insert("vary", "Accept-Encoding".parse().unwrap());
+                            if ae.contains("gzip") {
+                                r.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
+                            }
+                        }
+                        if req.uri().path() == "/lang" {
+                            r.headers_mut().insert("vary", "Accept-Language".parse().unwrap());
                         }
                         Ok::<_, Infallible>(r)
                     }
@@ -1888,6 +1900,35 @@ site a.test {{
     assert_eq!(get(&mut c, "/cookie").await.0, "MISS");
     // No cache there: no header.
     assert_eq!(get(&mut c, "/none/x").await.0, "");
+    // Vary: Accept-Encoding: kept by the request's encodings, each its own answer.
+    async fn get_ae(c: &mut hyper::client::conn::http2::SendRequest<ClientBody>, path: &str, ae: &str) -> (String, String) {
+        let mut req = Request::get(format!("https://a.test{path}")).body(empty()).unwrap();
+        if !ae.is_empty() {
+            req.headers_mut().insert("accept-encoding", ae.parse().unwrap());
+        }
+        let r = c.send_request(req).await.unwrap();
+        let x = r.headers().get("x-cache").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        (x, text(r).await)
+    }
+    let gz = get_ae(&mut c, "/enc", "gzip").await;
+    assert_eq!(gz.0, "MISS");
+    let plain = get_ae(&mut c, "/enc", "").await;
+    assert_eq!(plain.0, "MISS", "another encoding, another answer: {plain:?}");
+    for (ae, first) in [("gzip", &gz.1), ("", &plain.1)] {
+        let mut got = (String::new(), String::new());
+        for _ in 0..50 {
+            got = get_ae(&mut c, "/enc", ae).await;
+            if got.0 == "HIT" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((got.0.as_str(), &got.1), ("HIT", first), "Accept-Encoding: {ae:?}");
+    }
+    // Vary by anything else: not kept.
+    assert_eq!(get(&mut c, "/lang").await.0, "MISS");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(get(&mut c, "/lang").await.0, "MISS");
     // Stale: past its second, the server failing.
     assert_eq!(get(&mut c, "/short/s").await.0, "MISS");
     tokio::time::sleep(Duration::from_millis(1300)).await;

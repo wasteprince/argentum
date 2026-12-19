@@ -750,7 +750,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
     let mut subs: Vec<(String, String)> = Vec::new();
     let mut gw_params: Vec<(String, String)> = Vec::new();
     // proxy_cache: the rule, the key, bypassed, not to be kept.
-    let mut cache_req: Option<(Arc<crate::cache::Rule>, String, bool, bool)> = None;
+    let mut cache_req: Option<(Arc<crate::cache::Rule>, crate::cache::Key, bool, bool)> = None;
     type Mirror<'p> = (&'p Proxy, String, Vec<(String, String)>);
     let mut mirror_reqs: Vec<Mirror> = Vec::new();
     let mut up_pq = pq.clone();
@@ -1149,7 +1149,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                     let v = env.render(t);
                     no_cache |= !v.is_empty() && v != "0";
                 }
-                cache_req = Some((rule.clone(), k, bypass, no_cache));
+                cache_req = Some((rule.clone(), crate::cache::Key::new(k, headers), bypass, no_cache));
             }
             set = proxy.set_headers.iter().map(|(k, t)| (k.to_ascii_lowercase(), env.render(&with_ph(t)))).collect();
             adds_vars = proxy.add_headers.iter().map(|(k, t)| (k.clone(), env.render(t))).collect();

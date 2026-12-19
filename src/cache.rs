@@ -89,6 +89,29 @@ fn file_of(zone: &Zone, h: &[u8; 20]) -> PathBuf {
     PathBuf::from(&zone.conf.path).join(hex)
 }
 
+/// A request's place in the cache: its key, and the encodings it accepts, by which an answer
+/// with `Vary: Accept-Encoding` is kept (a gzip one does not go to a client that cannot read it).
+pub struct Key {
+    pub key: String,
+    pub accept_encoding: String,
+}
+
+impl Key {
+    pub fn new(key: String, request: &HeaderMap) -> Key {
+        let ae: Vec<&str> = request.get_all(http::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).map(str::trim).collect();
+        Key { key, accept_encoding: ae.join(", ") }
+    }
+
+    /// The file of the answer for this request's encodings.
+    fn variant(&self) -> [u8; 20] {
+        hash(&format!("{}\naccept-encoding: {}", self.key, self.accept_encoding))
+    }
+}
+
+/// The file under the key itself when its answers vary by encoding: it says to look for the
+/// request's variant (nginx keeps such a mark too).
+const VARIES: &[u8] = b"RWV1";
+
 /// What the cache has for a key.
 pub enum Look {
     Fresh(Response<Body>),
@@ -117,31 +140,48 @@ fn decode(data: &[u8]) -> Option<(u64, Response<Body>)> {
     Some((stale_at, r))
 }
 
-pub async fn look(rule: &Rule, key: &str) -> Look {
+pub async fn look(rule: &Rule, key: &Key) -> Look {
     let Some(zone) = ZONES.read().get(&rule.zone).cloned() else { return Look::Miss };
-    let h = hash(key);
-    let path = file_of(&zone, &h);
-    let Ok(data) = tokio::fs::read(&path).await else {
-        if let Some(m) = zone.index.lock().remove(&h) {
-            zone.size.fetch_sub(m.size, Ordering::Relaxed);
-        }
-        return Look::Miss;
-    };
+    let Some(mut data) = read(&zone, hash(&key.key)).await else { return Look::Miss };
+    if data == VARIES {
+        let Some(v) = read(&zone, key.variant()).await else { return Look::Miss };
+        data = v;
+    }
     let Some((stale_at, r)) = decode(&data) else { return Look::Miss };
     let t = now();
-    {
-        let mut idx = zone.index.lock();
-        let m = idx.entry(h).or_insert_with(|| {
-            zone.size.fetch_add(data.len() as u64, Ordering::Relaxed);
-            Meta { used: t, size: data.len() as u64 }
-        });
-        m.used = t;
-    }
     if t < stale_at {
         Look::Fresh(r)
     } else {
         Look::Stale(r)
     }
+}
+
+/// A file of the cache, marked used; None (and forgotten) if it is gone.
+async fn read(zone: &Zone, h: [u8; 20]) -> Option<Vec<u8>> {
+    let Ok(data) = tokio::fs::read(file_of(zone, &h)).await else {
+        if let Some(m) = zone.index.lock().remove(&h) {
+            zone.size.fetch_sub(m.size, Ordering::Relaxed);
+        }
+        return None;
+    };
+    let t = now();
+    let mut idx = zone.index.lock();
+    let m = idx.entry(h).or_insert_with(|| {
+        zone.size.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Meta { used: t, size: data.len() as u64 }
+    });
+    m.used = t;
+    drop(idx);
+    Some(data)
+}
+
+/// The request headers an answer varies by (Vary), lower case; none where proxy_ignore_headers
+/// has Vary.
+fn vary(rule: &Rule, h: &HeaderMap) -> Vec<String> {
+    if rule.ignore.iter().any(|i| i.eq_ignore_ascii_case("Vary")) {
+        return Vec::new();
+    }
+    h.get_all(http::header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect()
 }
 
 /// How long an answer may be kept, or None: not to be kept.
@@ -151,14 +191,10 @@ pub fn ttl(rule: &Rule, status: u16, h: &HeaderMap) -> Option<u64> {
         return None;
     }
     // An answer that varies by a request header is one of several under one key: kept, it would
-    // go to clients it was not made for (another's Cookie, Authorization, language). Only one
-    // that varies by encoding and is not encoded is the same for all.
-    if !ignored("Vary") {
-        let encoded = h.contains_key(http::header::CONTENT_ENCODING);
-        let other = h.get_all(http::header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim).filter(|n| !n.is_empty()).any(|n| encoded || !n.eq_ignore_ascii_case("accept-encoding"));
-        if other {
-            return None;
-        }
+    // go to clients it was not made for (another's Cookie, Authorization, language). One that
+    // varies by encoding alone (a gzip backend) is kept by the request's Accept-Encoding.
+    if vary(rule, h).iter().any(|n| n != "accept-encoding") {
+        return None;
     }
     if !ignored("X-Accel-Expires") {
         if let Some(v) = h.get("x-accel-expires").and_then(|v| v.to_str().ok()) {
@@ -213,9 +249,17 @@ fn httpdate(s: &str) -> Option<u64> {
     Some(days * 86400 + t[0] * 3600 + t[1] * 60 + t[2])
 }
 
-/// The answer passed on, and kept once read through whole.
-pub fn store(rule: &Rule, key: &str, ttl: u64, resp: Response<Body>) -> Response<Body> {
+/// The answer passed on, and kept once read through whole: under the key, or, if it varies by
+/// encoding, under the request's variant, the key's own file a mark to look there.
+pub fn store(rule: &Rule, key: &Key, ttl: u64, resp: Response<Body>) -> Response<Body> {
     let Some(zone) = ZONES.read().get(&rule.zone).cloned() else { return resp };
+    let h = if vary(rule, resp.headers()).is_empty() {
+        hash(&key.key)
+    } else {
+        let (zone, main) = (zone.clone(), hash(&key.key));
+        tokio::task::spawn_blocking(move || write(&zone, main, VARIES.to_vec()));
+        key.variant()
+    };
     let (parts, body) = resp.into_parts();
     let mut head = String::new();
     for (k, v) in &parts.headers {
@@ -226,7 +270,7 @@ pub fn store(rule: &Rule, key: &str, ttl: u64, resp: Response<Body>) -> Response
             head.push('\n');
         }
     }
-    let tee = Tee { body, zone, h: hash(key), stale_at: now() + ttl, status: parts.status.as_u16(), head, got: Vec::new(), max: rule.max_body.max(1), over: false };
+    let tee = Tee { body, zone, h, stale_at: now() + ttl, status: parts.status.as_u16(), head, got: Vec::new(), max: rule.max_body.max(1), over: false };
     Response::from_parts(parts, tee.boxed())
 }
 
@@ -364,6 +408,16 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("set-cookie", "a=1".parse().unwrap());
         assert_eq!(ttl(&rule, 200, &h), None);
+        // Vary: by encoding alone, kept (by the request's Accept-Encoding); by anything else, not.
+        for (v, kept) in [("Accept-Encoding", true), ("accept-encoding, ", true), ("Cookie", false), ("Accept-Encoding, Accept-Language", false), ("*", false)] {
+            let mut h = HeaderMap::new();
+            h.insert("vary", v.parse().unwrap());
+            h.insert("content-encoding", "gzip".parse().unwrap());
+            assert_eq!(ttl(&rule, 200, &h).is_some(), kept, "Vary: {v}");
+        }
+        let a = Key::new("k".into(), &[(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap())].into_iter().collect());
+        let b = Key::new("k".into(), &HeaderMap::new());
+        assert!(a.variant() != b.variant() && a.variant() != hash("k"));
         assert_eq!(httpdate("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777));
         assert_eq!(size("10m"), Some(10 << 20));
     }
