@@ -631,6 +631,29 @@ fn on_disk<'a>(path: &'a str, norm0: &str, norm_bytes: &'a [u8]) -> std::borrow:
     }
 }
 
+/// A directory asked for without its slash: nginx's 301 to it. The path's bytes escaped (the
+/// request's own where they are not UTF-8, as on disk), so a name that is not ASCII has its
+/// Location too; the arguments kept, any byte a header may not carry escaped.
+fn slash(uri: &str, args: Option<&str>, norm0: &str, norm_bytes: &[u8]) -> Response<Body> {
+    let mut to = crate::uri::encode(&on_disk(uri, norm0, norm_bytes));
+    to.push('/');
+    if let Some(a) = args.filter(|a| !a.is_empty()) {
+        to.push('?');
+        for &c in a.as_bytes() {
+            if c.is_ascii_graphic() {
+                to.push(c as char);
+            } else {
+                to.push_str(&format!("%{c:02X}"));
+            }
+        }
+    }
+    let mut r = own(StatusCode::MOVED_PERMANENTLY);
+    if let Ok(l) = HeaderValue::from_str(&to) {
+        r.headers_mut().insert(header::LOCATION, l);
+    }
+    r
+}
+
 /// Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400),
 /// on any port.
 fn two_hosts<B>(req: &Request<B>, c: &Conn) -> Option<Response<Body>> {
@@ -944,15 +967,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                             Some((t, _, true)) => {
                                 // A directory: asked for without its slash, nginx sends there.
                                 if !env.uri.ends_with('/') {
-                                    let mut to = format!("{}/", env.uri);
-                                    if let Some(a) = env.args.as_deref().filter(|a| !a.is_empty()) {
-                                        to = format!("{to}?{a}");
-                                    }
-                                    let mut r = own(StatusCode::MOVED_PERMANENTLY);
-                                    if let Ok(l) = HeaderValue::from_str(&to) {
-                                        r.headers_mut().insert(header::LOCATION, l);
-                                    }
-                                    break Act::Answer(r);
+                                    break Act::Answer(slash(&env.uri, env.args.as_deref(), &norm0, &norm_bytes));
                                 }
                                 // Its index: nginx's index module goes there anew (its location may differ).
                                 env.uri = t;
@@ -1000,17 +1015,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                             crate::files::Found::File(p) => break Act::File(p, px, status_as, enc),
                             crate::files::Found::Dir(d) if f.autoindex => break Act::Listing(d, env.uri.clone()),
                             crate::files::Found::Dir(_) => err = Some(403),
-                            crate::files::Found::Slash => {
-                                let mut to = format!("{}/", env.uri);
-                                if let Some(a) = env.args.as_deref().filter(|a| !a.is_empty()) {
-                                    to = format!("{to}?{a}");
-                                }
-                                let mut r = own(StatusCode::MOVED_PERMANENTLY);
-                                if let Ok(l) = HeaderValue::from_str(&to) {
-                                    r.headers_mut().insert(header::LOCATION, l);
-                                }
-                                break Act::Answer(r);
-                            }
+                            crate::files::Found::Slash => break Act::Answer(slash(&env.uri, env.args.as_deref(), &norm0, &norm_bytes)),
                             crate::files::Found::Missing => {
                                 if nginx() {
                                     crate::log::error("open", &format!("\"{}\" failed (2: No such file or directory)", f.locate(on_disk(&env.uri, &norm0, &norm_bytes)).map(|p| p.display().to_string()).unwrap_or_default()));

@@ -3268,6 +3268,8 @@ async fn the_audits_attacks_stay_closed() {
         std::fs::write(www.join("y\u{FFFD}"), "utf8-fffd").unwrap();
         std::fs::create_dir_all(name(b"d\xfe")).unwrap();
         std::fs::write(name(b"d\xfe").join("index.html"), "dir-fe").unwrap();
+        std::fs::create_dir_all(www.join("caf\u{e9}")).unwrap();
+        std::fs::create_dir_all(www.join("tf").join(std::ffi::OsStr::from_bytes(b"e\xff"))).unwrap();
     }
     let ca = dir.join("ca.pem");
     {
@@ -3290,6 +3292,8 @@ site plain.test {{
 site open.test {{
     root {w}
     route ~ /\. {{ deny all }}
+    route /al/ {{ alias {w}/ }}
+    route /tf/ {{ files; try $uri $uri/ =404 }}
 }}
 site mtls.test {{
     client-ca {ca} required
@@ -3352,6 +3356,21 @@ site auth.test {{
     assert_eq!(file("/y%ff").await.0, "404");
     assert_eq!(file("/d%fe/").await, ("200".into(), "dir-fe".into()));
     assert_eq!(file("/d%ff/").await.0, "404");
+    // A directory without its slash: a 301 whose Location is its path escaped, the request's own
+    // bytes, the arguments kept; a name that is not ASCII has one too.
+    let moved = |path: &'static str| async move {
+        let mut t = tls(https, "open.test", "http/1.1", b"").await.unwrap();
+        t.write_all(format!("GET {path} HTTP/1.1\r\nHost: open.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split(' ').nth(1).unwrap_or("").to_string();
+        let to = text.lines().find(|l| l.to_ascii_lowercase().starts_with("location: ")).map(|l| l[10..].to_string()).unwrap_or_default();
+        (status, to)
+    };
+    for (path, to) in [("/d%fe", "/d%FE/"), ("/d%fe?x=1&y", "/d%FE/?x=1&y"), ("/caf%C3%A9", "/caf%C3%A9/"), ("/al/d%fe", "/al/d%FE/"), ("/tf/e%ff", "/tf/e%FF/"), ("/tf", "/tf/")] {
+        assert_eq!(moved(path).await, ("301".to_string(), to.to_string()), "{path}");
+    }
     let seen = |path: &'static str| async move {
         let mut t = tls(https, "deny.test", "http/1.1", b"").await.unwrap();
         t.write_all(format!("GET {path} HTTP/1.1\r\nHost: deny.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
