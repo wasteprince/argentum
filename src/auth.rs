@@ -19,10 +19,12 @@ pub struct Basic {
     /// Logins already checked and good (a bcrypt check costs milliseconds), by a keyed hash of
     /// user and password: no password is kept in memory as it is.
     ok: Mutex<HashSet<(u64, u64)>>,
-    /// What an unknown user's password is checked against (the answer thrown away): one of the
-    /// users' own hashes, of the kind (scheme and cost) most of them are, so that an unknown user
-    /// takes as long as a known one and the time does not tell which names exist.
-    stand_in: Option<String>,
+    /// One of the users' own hashes of each kind (scheme and cost) in the file, by kind. Every
+    /// login is checked against one hash of each kind: its user's own for its kind, these for the
+    /// others (the answers thrown away), and an unknown user's against these alone; so a login
+    /// takes as long whoever it names, and the time does not tell which names exist, in a file of
+    /// one kind or of several.
+    stand_ins: Vec<(String, String)>,
 }
 
 /// What a check came to.
@@ -70,19 +72,18 @@ fn kind(hash: &str) -> String {
     }
 }
 
-/// The stand-in for unknown users: a hash of the kind most users' are, the first such user's by
-/// name.
-fn stand_in(users: &HashMap<String, String>) -> Option<String> {
-    let mut by_kind: HashMap<String, (usize, &str, &str)> = HashMap::new();
+/// The stand-ins: a hash of each kind the users' are, the first such user's by name.
+fn stand_ins(users: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut by_kind: HashMap<String, (&str, &str)> = HashMap::new();
     for (u, h) in users {
-        let e = by_kind.entry(kind(h)).or_insert((0, u.as_str(), h.as_str()));
-        e.0 += 1;
-        if u.as_str() < e.1 {
-            e.1 = u.as_str();
-            e.2 = h.as_str();
+        let e = by_kind.entry(kind(h)).or_insert((u.as_str(), h.as_str()));
+        if u.as_str() < e.0 {
+            *e = (u.as_str(), h.as_str());
         }
     }
-    by_kind.into_values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1))).map(|(_, _, h)| h.to_string())
+    let mut out: Vec<(String, String)> = by_kind.into_iter().map(|(k, (_, h))| (k, h.to_string())).collect();
+    out.sort();
+    out
 }
 
 fn key(user: &str, pass: &str) -> (u64, u64) {
@@ -212,8 +213,8 @@ fn failed(ip: IpAddr) {
 
 impl Basic {
     pub fn new(realm: String, users: HashMap<String, String>) -> Basic {
-        let stand_in = stand_in(&users);
-        Basic { realm, users, ok: Mutex::new(HashSet::new()), stand_in }
+        let stand_ins = stand_ins(&users);
+        Basic { realm, users, ok: Mutex::new(HashSet::new()), stand_ins }
     }
 
     /// An htpasswd file's users: `name:hash` lines, # comments.
@@ -233,6 +234,16 @@ impl Basic {
         Ok(Basic::new(realm, users))
     }
 
+    /// The hashes a login is checked against: one of each kind in the file, the user's own for
+    /// its kind, and last; whether the user is one.
+    fn hashes(&self, user: &str) -> (Vec<String>, bool) {
+        let Some(own) = self.users.get(user) else { return (self.stand_ins.iter().map(|(_, h)| h.clone()).collect(), false) };
+        let mine = kind(own);
+        let mut out: Vec<String> = self.stand_ins.iter().filter(|(k, _)| *k != mine).map(|(_, h)| h.clone()).collect();
+        out.push(own.clone());
+        (out, true)
+    }
+
     /// Whether an Authorization header's login is one of the users. The hash is checked off the
     /// async threads, a few at a time; an address with too many bad logins waits a minute.
     pub async fn check(&self, header: Option<&str>, ip: IpAddr) -> Verdict {
@@ -249,11 +260,11 @@ impl Basic {
         if self.ok.lock().is_ok_and(|m| m.contains(&k)) {
             return Verdict::Good;
         }
-        let known = self.users.get(user);
-        let Some(hash) = known.or(self.stand_in.as_ref()).cloned() else {
+        let (hashes, known) = self.hashes(user);
+        if hashes.is_empty() {
             failed(ip);
             return Verdict::Bad;
-        };
+        }
         // The login counts as a bad one before its hash is checked, and only while the address has
         // fewer than the limit: a burst sent at once, all of it past the check above before the
         // first hash is done, cannot outrun the limit. A good one gives its place back.
@@ -262,9 +273,15 @@ impl Basic {
         }
         let pass = pass.to_string();
         let good = match CHECKS.acquire().await {
-            Ok(_permit) => tokio::task::spawn_blocking(move || verify(&pass, &hash)).await.unwrap_or(false),
+            Ok(_permit) => tokio::task::spawn_blocking(move || {
+                // Every one checked, none skipped on the answer of another.
+                let all: Vec<bool> = hashes.iter().map(|h| verify(&pass, h)).collect();
+                known && all.last() == Some(&true)
+            })
+            .await
+            .unwrap_or(false),
             Err(_) => false,
-        } && known.is_some();
+        };
         if good {
             FAILS.refund(ip);
             if let Ok(mut m) = self.ok.lock() {
@@ -463,8 +480,8 @@ mod tests {
         assert_eq!(a.check(Some(&login("nope")), me).await, Verdict::Throttled);
     }
 
-    /// An unknown user is checked against a hash of the kind the users' are: as long as a known
-    /// one, whatever the file's scheme and cost.
+    /// Every login is checked against one hash of each kind in the file, its user's own for its
+    /// kind: as long whoever it names, whatever the file's schemes and costs.
     #[test]
     fn an_unknown_user_costs_what_a_known_one_does() {
         let users = |hs: &[&str]| hs.iter().enumerate().map(|(i, h)| (format!("u{i}"), h.to_string())).collect::<HashMap<_, _>>();
@@ -476,10 +493,48 @@ mod tests {
         assert_eq!(kind(&base64::engine::general_purpose::STANDARD.encode(&b5)), "$2$05");
         assert_eq!(kind("$6$rounds=9000$salt$x"), "$6$rounds=9000");
         assert_eq!(kind("{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ="), "{SHA}");
-        assert_eq!(stand_in(&users(&[apr])).as_deref(), Some(apr));
-        assert_eq!(stand_in(&users(&[&b5, apr, &b5])).as_deref().map(kind), Some("$2$05".to_string()));
-        assert_eq!(stand_in(&users(&[&b6, &b5, apr])).as_deref(), Some(b6.as_str()), "a tie: the first user's by name");
-        assert_eq!(stand_in(&HashMap::new()), None);
+        let kinds = |a: &Basic, u: &str| {
+            let (hs, known) = a.hashes(u);
+            let mut k: Vec<String> = hs.iter().map(|h| kind(h)).collect();
+            k.sort();
+            (k, known)
+        };
+        let one = Basic::new("r".into(), users(&[apr]));
+        assert_eq!(one.hashes("u0"), (vec![apr.to_string()], true));
+        assert_eq!(one.hashes("nobody"), (vec![apr.to_string()], false));
+        let mixed = Basic::new("r".into(), users(&[&b5, apr, &b5, &b6]));
+        let all = vec!["$2$05".to_string(), "$2$06".to_string(), "$apr1".to_string()];
+        for u in ["u0", "u1", "u2", "u3"] {
+            assert_eq!(kinds(&mixed, u), (all.clone(), true), "{u}");
+            assert_eq!(mixed.hashes(u).0.last(), mixed.users.get(u), "{u}: its own hash");
+        }
+        assert_eq!(kinds(&mixed, "nobody"), (all, false));
+        assert_eq!(stand_ins(&users(&[&b5, apr, &b5])).iter().find(|(k, _)| k == "$2$05").map(|(_, h)| h.as_str()), Some(b5.as_str()), "the first user's by name");
+        assert!(Basic::new("r".into(), HashMap::new()).hashes("u").0.is_empty());
+    }
+
+    /// The same by the clock, in a file of two kinds: a known user of the cheap kind, one of the
+    /// costly kind and an unknown one take as long (before, the unknown one took what the most
+    /// common kind costs, and a known user its own kind).
+    #[tokio::test]
+    async fn names_in_a_mixed_file_take_as_long() {
+        let apr = "$apr1$abcdefgh$h9FWgUz3n9YxylKLlR5SQ/".to_string();
+        let users = [("a1", apr.clone()), ("a2", apr), ("b1", bcrypt::hash("secret", 9).unwrap())];
+        let a = Basic::new("r".into(), users.into_iter().map(|(u, h)| (u.to_string(), h)).collect());
+        async fn median(a: &Basic, user: &str, first: u8) -> std::time::Duration {
+            let mut took = Vec::new();
+            for i in 0..3u8 {
+                let h = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:wrong")));
+                let t0 = Instant::now();
+                assert_eq!(a.check(Some(&h), IpAddr::from([198, 51, 100, first + i])).await, Verdict::Bad);
+                took.push(t0.elapsed());
+            }
+            took.sort();
+            took[1]
+        }
+        let (cheap, costly, nobody) = (median(&a, "a1", 110).await, median(&a, "b1", 120).await, median(&a, "nobody", 130).await);
+        let (lo, hi) = ([cheap, costly, nobody].into_iter().min().unwrap(), [cheap, costly, nobody].into_iter().max().unwrap());
+        assert!(lo * 2 > hi, "known apr1 {cheap:?}, known bcrypt {costly:?}, unknown {nobody:?}");
     }
 
     /// The same by the clock: an unknown user of an apr1 file is as quick as a known one with a
