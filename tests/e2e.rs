@@ -1759,6 +1759,10 @@ site a.test {{
     }}
     route ~ \.php(/|$) {{ php php }}
     route /scgi/ {{ scgi 127.0.0.1:{scgi} }}
+    route /unlimited/ {{
+        max-body 0
+        scgi 127.0.0.1:{scgi}
+    }}
     route /uwsgi/ {{ uwsgi 127.0.0.1:{uwsgi} }}
 }}
 "#
@@ -1791,6 +1795,16 @@ site a.test {{
     let r = ask("PUT", "/uwsgi/z", "u-body").await.unwrap();
     assert_eq!(r.status(), 202);
     assert_eq!(text(r).await, "/uwsgi/z||hdr|u-body");
+    // A body past 16 MB: 413 with no max-body (it is held in memory), passed with `max-body 0`.
+    let big = Bytes::from(vec![b'x'; (16 << 20) + 1]);
+    for (path, status) in [("/scgi/big", 413), ("/unlimited/big", 200)] {
+        let r = Request::post(format!("https://a.test{path}")).body(Full::new(big.clone()).map_err(|e| match e {}).boxed()).unwrap();
+        let r = c.send_request(r).await.unwrap();
+        assert_eq!(r.status(), status, "{path}");
+        if status == 200 {
+            assert_eq!(text(r).await.len(), "/unlimited/big|1||".len() + big.len());
+        }
+    }
 }
 
 /// cache: kept, served again, bypassed, not kept with a cookie, stale on failure, still there

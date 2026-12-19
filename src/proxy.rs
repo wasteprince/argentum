@@ -858,9 +858,9 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
                     }
                 }
             }
-            if err.is_none() && px.max_body > 0 {
+            if let Some(max) = px.max_body.filter(|m| err.is_none() && *m > 0) {
                 let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                if len > px.max_body {
+                if len > max {
                     crate::log::error("body", &format!("client intended to send too large body: {len} bytes"));
                     err = Some(413);
                 }
@@ -1217,8 +1217,9 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         cache_status(&mut adds_vars, "");
         let headers = req.headers().clone();
         let body = req.into_body().map_err(Into::into).boxed();
-        // Held in memory whole: never more than max-body, or 16 MB with none set.
-        let cap = if proxy.max_body > 0 { proxy.max_body } else { crate::cgi::DEFAULT_MAX_BODY };
+        // Held in memory whole: never more than max-body, or 16 MB with none set (`max-body 0`
+        // is no limit, as said).
+        let cap = proxy.max_body.unwrap_or(crate::cgi::DEFAULT_MAX_BODY);
         let mut r = match crate::cgi::call(&g, std::mem::take(&mut gw_params), &headers, body, cap).await {
             Ok(r) => r,
             Err(e) => {
@@ -1286,7 +1287,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
     // max-body for every framing (chunked, HTTP/2, HTTP/3), not only a Content-Length: a body
     // that goes past it ends the request, and the client gets 413.
     let too_big = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let body = crate::body::limit(body.map_err(Into::into).boxed(), proxy.max_body, too_big.clone());
+    let body = crate::body::limit(body.map_err(Into::into).boxed(), proxy.max_body.unwrap_or(0), too_big.clone());
     // A request with no body can be sent again as it is (to the next server after a bad answer).
     let resend = if hyper::body::Body::is_end_stream(&body) { Some((parts.method.clone(), parts.headers.clone())) } else { None };
     strip_hop(&mut parts.headers, upgrade);
@@ -1385,7 +1386,7 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
             Ok(r) => r,
             Err(e) => {
                 if too_big.load(Ordering::Relaxed) || crate::body::too_large(e.err.as_ref()) {
-                    crate::log::error("body", &format!("client intended to send too large body: more than {} bytes", proxy.max_body));
+                    crate::log::error("body", &format!("client intended to send too large body: more than {} bytes", proxy.max_body.unwrap_or(0)));
                     return Ok(own(StatusCode::PAYLOAD_TOO_LARGE));
                 }
                 lease.failed();

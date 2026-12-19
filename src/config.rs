@@ -259,8 +259,9 @@ pub struct Proxy {
     pub internal: bool,
     /// Response headers to take away (proxy_hide_header, header -Name).
     pub hide_headers: Vec<String>,
-    /// client_max_body_size: a bigger body is 413; 0: no limit.
-    pub max_body: u64,
+    /// client_max_body_size: a bigger body is 413; 0: no limit. None, not set: no limit either,
+    /// but a gateway's body, held in memory whole, stops at cgi::DEFAULT_MAX_BODY.
+    pub max_body: Option<u64>,
     /// A regex location's regex: its captures are $1... in the location.
     pub loc_re: Option<regex::Regex>,
     /// limit_except: the methods let through, and allow/deny for the others.
