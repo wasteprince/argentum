@@ -731,6 +731,20 @@ pub fn trusts(nets: &[Net], ip: std::net::IpAddr) -> bool {
     nets.iter().any(|n| n.contains(ip))
 }
 
+/// The address the trust checks go by (`trust`, and "local" for `client-ip-from`). A PROXY
+/// header's client when its sender vouches for it: the sender is in `proxy-protocol`'s networks,
+/// or this machine (a local hop: Xray, a site's Unix socket); then a CDN's address a balancer
+/// names is trusted, and a client that came through a local hop is not local. Otherwise the
+/// connection's own peer: on a port that takes the header from anyone (no networks), whoever
+/// reaches it could name an address of `trust` and with it any client.
+pub fn trust_peer(allow: &[Net], peer: std::net::IpAddr, named: Option<std::net::IpAddr>) -> std::net::IpAddr {
+    let peer = canon(peer);
+    match named {
+        Some(c) if peer.is_loopback() || allow.iter().any(|n| n.contains(peer)) => canon(c),
+        _ => peer,
+    }
+}
+
 /// The client's address in a chain of them (X-Forwarded-For): from the right, the first that is
 /// not a trusted proxy — the left ones are whatever the client wrote (nginx's real_ip_recursive).
 pub fn real_ip(chain: &str, nets: &[Net]) -> Option<std::net::IpAddr> {
@@ -752,7 +766,7 @@ pub fn warnings(cfg: &Config) -> Vec<String> {
     }
     for s in &cfg.sites {
         if s.client_from.is_some() && cfg.front.trusted.is_empty() {
-            w.push(format!("{}: client-ip-from верит заголовку только с loopback и сетей trust", s.hosts.first().map(String::as_str).unwrap_or("_")));
+            w.push(format!("{}: client-ip-from верит заголовку только с loopback и сетей trust (за PROXY-заголовком — по адресу из него)", s.hosts.first().map(String::as_str).unwrap_or("_")));
         }
     }
     w
@@ -773,5 +787,22 @@ mod trust_tests {
         assert_eq!(real_ip("10.0.0.3, 127.0.0.1", &nets), Some(ip("10.0.0.3")));
         assert_eq!(real_ip("junk", &nets), None);
         assert!(!trusts(&nets, ip("127.0.0.1")) && trusts(&nets, ip("10.1.2.3")) && !trusts(&nets, ip("8.8.8.8")));
+    }
+
+    #[test]
+    fn trust_goes_by_the_peer_a_proxy_header_vouches_for() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let balancers = vec![Net::parse("10.0.0.0/8").unwrap()];
+        // The audit's attack: a header from anyone on a port without networks names an address
+        // of `trust`; the peer it came from is who counts.
+        assert_eq!(trust_peer(&[], ip("198.51.100.9"), Some(ip("10.1.1.1"))), ip("198.51.100.9"));
+        // A balancer of the networks: the CDN or client it names.
+        assert_eq!(trust_peer(&balancers, ip("10.0.0.5"), Some(ip("203.0.113.7"))), ip("203.0.113.7"));
+        assert_eq!(trust_peer(&balancers, ip("198.51.100.9"), Some(ip("10.1.1.1"))), ip("198.51.100.9"));
+        // A local hop (Xray, a Unix socket): the client it names is no longer this machine.
+        assert_eq!(trust_peer(&[], ip("127.0.0.1"), Some(ip("203.0.113.5"))), ip("203.0.113.5"));
+        assert_eq!(trust_peer(&[], ip("::ffff:127.0.0.1"), Some(ip("::ffff:203.0.113.5"))), ip("203.0.113.5"));
+        // No header (or LOCAL): the peer.
+        assert_eq!(trust_peer(&balancers, ip("127.0.0.1"), None), ip("127.0.0.1"));
     }
 }

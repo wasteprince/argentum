@@ -187,10 +187,10 @@ pub struct Conn {
     pub peer: SocketAddr,
     /// The address the connection came to.
     pub local: SocketAddr,
-    /// The peer was a proxy whose headers name the client.
+    /// The peer the trust checks go by (config::trust_peer) is a proxy whose headers name the
+    /// client (`trust`).
     pub trusted: bool,
-    /// The connection itself (not what a PROXY header says) came from this machine: a local
-    /// hop, believed for `client-ip-from`.
+    /// That peer is this machine: a local hop, believed for `client-ip-from`.
     pub local_peer: bool,
     pub sni: Option<String>,
     /// The client's certificate, on a site that asks for one.
@@ -710,8 +710,9 @@ async fn serve_in<B: InBody>(compiled: &Compiled, site: &Site, c: &Conn, mut req
         return Ok(r);
     }
     let mut client = SocketAddr::new(client_ip(&req, c, &compiled.cfg), c.peer.port());
-    // client-ip-from: believed from a trusted peer only (`trust`, or this machine), else anyone
-    // could name any address and step around allow/deny, geo and the limits.
+    // client-ip-from: believed from a trusted peer only (`trust`, or this machine, and not a
+    // client a local hop's PROXY header names), else anyone could name any address and step
+    // around allow/deny, geo and the limits.
     if let Some(h) = site.client_from.as_ref().filter(|_| c.trusted || c.local_peer) {
         if let Some(ip) = req.headers().get(h.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| crate::config::real_ip(v, &compiled.cfg.front.trusted)) {
             client = SocketAddr::new(canon(ip), client.port());

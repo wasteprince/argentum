@@ -3288,3 +3288,97 @@ site auth.test {{
     assert!(last.contains(" 429 "), "{last}");
     drop(p);
 }
+
+/// What a TLS port answers to a GET after these bytes, with these headers: the status and the
+/// body.
+async fn tls_get_with(port: u16, name: &str, prefix: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
+    let mut c = h1_client(port, name, prefix).await;
+    let mut req = Request::get("/").header("host", name);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = c.send_request(req.body(empty()).unwrap()).await.unwrap();
+    let status = r.status().as_u16();
+    (status, text(r).await)
+}
+
+/// This machine's address that is not loopback, if it has one (no packet is sent).
+fn outside_addr() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+/// `trust` and `client-ip-from` go by the peer a PROXY header's sender vouches for: a local hop
+/// (or a network of `proxy-protocol`) names the client, and that client is who is trusted, or
+/// not, and who is local, or not. A header from anyone on a port without networks names the
+/// client, but no trust comes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_goes_by_the_peer_a_proxy_header_vouches_for() {
+    let (tls, pp, plain, open) = (free_port(), free_port(), free_port(), free_port());
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls}
+listen 127.0.0.1:{pp} proxy-protocol
+listen 127.0.0.1:{plain} http proxy-protocol
+listen {open} http proxy-protocol
+tls CERT KEY
+trust 192.0.2.0/24
+client-ip-header X-Forwarded-For
+site cip.test {{
+    http {plain} {open}
+    client-ip-from X-Real-IP
+    deny 203.0.113.0/24
+    respond 200 "ip=$remote_addr"
+}}
+site who.test {{
+    http {plain} {open}
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    let server: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let pp_from = |c: &str| proxy_header(1, format!("{c}:40000").parse().unwrap(), server);
+    let plain_get = |port: u16, pp: Vec<u8>, host: &'static str, hdr: &'static str| async move {
+        let mut req = pp;
+        req.extend_from_slice(format!("GET / HTTP/1.1\r\nHost: {host}\r\n{hdr}\r\nConnection: close\r\n\r\n").as_bytes());
+        let got = String::from_utf8_lossy(&raw(port, &req).await).into_owned();
+        let status = got.split(' ').nth(1).unwrap_or("").to_string();
+        (status, got.rsplit("\r\n\r\n").next().unwrap_or("").to_string())
+    };
+    // A client a local hop names is not local: its own X-Real-IP is not believed, its address
+    // is denied.
+    let (status, _) = tls_get_with(pp, "cip.test", &pp_from("203.0.113.5"), &[("x-real-ip", "198.51.100.8")]).await;
+    assert_eq!(status, 403, "TLS port behind a local hop");
+    assert_eq!(plain_get(plain, pp_from("203.0.113.5"), "cip.test", "X-Real-IP: 198.51.100.8").await.0, "403", "plain port behind a local hop");
+    // The local hop itself, no header: believed.
+    assert_eq!(tls_get_with(tls, "cip.test", b"", &[("x-real-ip", "198.51.100.8")]).await, (200, "ip=198.51.100.8".into()));
+    // A CDN of `trust` that a local balancer names: its X-Forwarded-For names the client.
+    assert_eq!(tls_get_with(pp, "who.test", &pp_from("192.0.2.10"), &[("x-forwarded-for", "198.51.100.7")]).await, (200, "ip=198.51.100.7".into()));
+    assert_eq!(plain_get(plain, pp_from("192.0.2.10"), "who.test", "X-Forwarded-For: 198.51.100.7").await.1, "ip=198.51.100.7");
+    // A client outside `trust`: its own X-Forwarded-For is not believed.
+    assert_eq!(tls_get_with(pp, "who.test", &pp_from("203.0.113.5"), &[("x-forwarded-for", "198.51.100.7")]).await, (200, "ip=203.0.113.5".into()));
+    // The audit's attack: from an outside address to a port that takes the header from anyone,
+    // a header naming an address of `trust`. The client is who it names; the trust is not.
+    match outside_addr() {
+        Some(me) => {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind(SocketAddr::new(me, 0)).unwrap();
+            let mut c = s.connect(SocketAddr::new(me, open)).await.unwrap();
+            let mut req = pp_from("192.0.2.10");
+            req.extend_from_slice(b"GET / HTTP/1.1\r\nHost: who.test\r\nX-Forwarded-For: 198.51.100.7\r\nConnection: close\r\n\r\n");
+            c.write_all(&req).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            let got = String::from_utf8_lossy(&out).into_owned();
+            assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("ip=192.0.2.10"), "{got}");
+        }
+        None => eprintln!("no address but loopback: the open port's case is not tried"),
+    }
+    drop(p);
+}
