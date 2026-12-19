@@ -3552,6 +3552,47 @@ site who.test {{
     drop(p);
 }
 
+/// A Unix socket's client has no address: a stream into the TLS port sends LOCAL (v2) or
+/// UNKNOWN (v1), which names nobody, and the connection is this machine's own, as behind
+/// nginx's `listen unix:`; not a client at 0.0.0.0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_relay_names_nobody() {
+    let tls = free_port();
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls} proxy-protocol optional
+tls CERT KEY
+stream unix:DIR/v2.sock to self send-proxy v2
+stream unix:DIR/v1.sock to self send-proxy v1
+site cip.test {{
+    client-ip-from X-Real-IP
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    for v in ["v1", "v2"] {
+        let path = p.dir.join(format!("{v}.sock"));
+        let mut io = None;
+        for _ in 0..50 {
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(c) => {
+                    io = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let got = get_over(io.expect("the socket"), "cip.test", b"", &[("x-real-ip", "198.51.100.8")]).await;
+        assert_eq!(got, (200, "ip=198.51.100.8".into()), "{v}");
+    }
+    drop(p);
+}
+
 /// A ClientHello (or a PROXY header) that comes in two segments with a gap between them is
 /// answered as soon as its last part is in, not when a sleep in between ends: a post-quantum
 /// hello spans segments, and a lost one comes later.

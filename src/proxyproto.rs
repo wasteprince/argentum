@@ -149,6 +149,16 @@ pub fn header(version: u8, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
     out
 }
 
+/// The header naming nobody, version 1 (UNKNOWN) or 2 (LOCAL): for a client without an address.
+pub fn local(version: u8) -> Vec<u8> {
+    if version == 1 {
+        return b"PROXY UNKNOWN\r\n".to_vec();
+    }
+    let mut out = V2_SIG.to_vec();
+    out.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+    out
+}
+
 fn canon(a: SocketAddr) -> SocketAddr {
     SocketAddr::new(crate::config::canon(a.ip()), a.port())
 }
@@ -205,11 +215,14 @@ mod tests {
         assert_eq!(&rest, b"\x16\x03\x01hello");
         // LOCAL and UNKNOWN: a header, that names nobody.
         assert_eq!(through(b"PROXY UNKNOWN\r\n").await.0, Header::Local);
-        let mut local = V2_SIG.to_vec();
-        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
-        let (got, rest) = through(&local).await;
+        let mut v2 = V2_SIG.to_vec();
+        v2.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        let (got, rest) = through(&v2).await;
         assert_eq!(got, Header::Local);
         assert_eq!(&rest, b"\x16\x03\x01hello");
+        // The ones sent for a client without an address.
+        assert_eq!(local(2), v2);
+        assert_eq!(through(&local(1)).await.0, Header::Local);
         // A v2 header over a Unix socket (Xray's xver from a socket): the same.
         let mut unix = V2_SIG.to_vec();
         unix.extend_from_slice(&[0x21, 0x31, 0, 216]);
