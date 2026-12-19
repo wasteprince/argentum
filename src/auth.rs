@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::Engine;
 
@@ -32,8 +33,8 @@ pub enum Verdict {
 /// Bad logins an address may have in a minute before it waits.
 const FAILS_PER_MINUTE: u32 = 10;
 
-/// Bad logins by address: how many, since when.
-static FAILS: std::sync::LazyLock<Mutex<HashMap<IpAddr, (u32, Instant)>>> = std::sync::LazyLock::new(Default::default);
+/// Bad logins by address.
+static FAILS: std::sync::LazyLock<Fails> = std::sync::LazyLock::new(Fails::new);
 
 /// The hash checks running at once: as many as there are cores, so that a flood of bad passwords
 /// waits its turn instead of taking every thread from the other sites and the tunnels.
@@ -57,21 +58,96 @@ fn key(user: &str, pass: &str) -> (u64, u64) {
     (h(&KEYS.0), h(&KEYS.1))
 }
 
+/// Bad logins by address, in a table of a fixed size: a slot is one word, an address's tag, its
+/// count and the second its minute began. A flood of new addresses (a malformed login costs no
+/// hash) takes no more memory and costs two loads and a compare-and-swap each, with no lock and no
+/// scan; an IPv6 client counts by its /64, the least a host has to itself. Two slots an address
+/// may take: a new one goes to a free or expired slot of the two, else over the one with fewer
+/// bad logins, so a flood of addresses tried once does not push out one that tried ten times.
+struct Fails {
+    slots: Box<[AtomicU64]>,
+    keys: RandomState,
+    epoch: Instant,
+}
+
+/// The table's slots: 512 KB, made at the first login checked.
+const SLOTS: usize = 1 << 16;
+
+/// A second in the slot's 24 bits (194 days, then round again).
+const SECS: u32 = 0xff_ffff;
+
+fn pack(tag: u32, n: u8, since: u32) -> u64 {
+    ((tag as u64) << 32) | ((n as u64) << 24) | (since & SECS) as u64
+}
+
+fn unpack(v: u64) -> (u32, u8, u32) {
+    ((v >> 32) as u32, (v >> 24) as u8, v as u32 & SECS)
+}
+
+impl Fails {
+    fn new() -> Fails {
+        Fails { slots: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(), keys: RandomState::new(), epoch: Instant::now() }
+    }
+
+    fn now(&self) -> u32 {
+        self.epoch.elapsed().as_secs() as u32 & SECS
+    }
+
+    /// The address's tag (never 0, an empty slot's) and its two slots.
+    fn place(&self, ip: IpAddr) -> (u32, usize, usize) {
+        let mut h = self.keys.build_hasher();
+        match crate::config::canon(ip) {
+            IpAddr::V4(a) => (4u8, u32::from(a) as u64).hash(&mut h),
+            IpAddr::V6(a) => (6u8, (u128::from(a) >> 64) as u64).hash(&mut h),
+        }
+        let h = h.finish();
+        (((h >> 32) as u32).max(1), h as usize % SLOTS, (h >> 16) as usize % SLOTS)
+    }
+
+    fn live(&self, since: u32, now: u32) -> bool {
+        now.wrapping_sub(since) & SECS < 60
+    }
+
+    fn throttled(&self, ip: IpAddr) -> bool {
+        let (tag, a, b) = self.place(ip);
+        let now = self.now();
+        [a, b].iter().any(|&i| {
+            let (t, n, since) = unpack(self.slots[i].load(Ordering::Relaxed));
+            t == tag && n as u32 >= FAILS_PER_MINUTE && self.live(since, now)
+        })
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let (tag, a, b) = self.place(ip);
+        // A few tries against others at the same slot; a count lost to a race is no harm.
+        for _ in 0..4 {
+            let now = self.now();
+            let (va, vb) = (self.slots[a].load(Ordering::Relaxed), self.slots[b].load(Ordering::Relaxed));
+            let (ua, ub) = (unpack(va), unpack(vb));
+            let mine = |u: (u32, u8, u32)| u.0 == tag && self.live(u.2, now);
+            let free = |u: (u32, u8, u32)| u.0 == 0 || !self.live(u.2, now);
+            let (i, old, new) = if mine(ua) {
+                (a, va, pack(tag, ua.1.saturating_add(1), ua.2))
+            } else if mine(ub) {
+                (b, vb, pack(tag, ub.1.saturating_add(1), ub.2))
+            } else if free(ua) || (!free(ub) && ua.1 <= ub.1) {
+                (a, va, pack(tag, 1, now))
+            } else {
+                (b, vb, pack(tag, 1, now))
+            };
+            if self.slots[i].compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
 fn throttled(ip: IpAddr) -> bool {
-    let Ok(m) = FAILS.lock() else { return false };
-    m.get(&ip).is_some_and(|(n, since)| *n >= FAILS_PER_MINUTE && since.elapsed() < Duration::from_secs(60))
+    FAILS.throttled(ip)
 }
 
 fn failed(ip: IpAddr) {
-    let Ok(mut m) = FAILS.lock() else { return };
-    if m.len() > 100_000 {
-        m.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(60));
-    }
-    let e = m.entry(ip).or_insert((0, Instant::now()));
-    if e.1.elapsed() >= Duration::from_secs(60) {
-        *e = (0, Instant::now());
-    }
-    e.0 += 1;
+    FAILS.failed(ip)
 }
 
 impl Basic {
@@ -283,5 +359,31 @@ mod tests {
         }
         assert_eq!(a.check(Some(&h), them).await, Verdict::Throttled);
         assert_eq!(a.check(Some(&h), me).await, Verdict::Good);
+    }
+
+    /// Bad logins from ever new addresses (a malformed login costs no hash): the table stays its
+    /// size and each costs the same, however many came before; one that tried ten times stays
+    /// throttled through the flood; an IPv6 /64 counts as one.
+    #[test]
+    fn a_flood_of_addresses_costs_little() {
+        let t = Fails::new();
+        let brute: IpAddr = "198.51.100.200".parse().unwrap();
+        for _ in 0..FAILS_PER_MINUTE {
+            t.failed(brute);
+        }
+        let start = Instant::now();
+        for i in 0..300_000u32 {
+            t.failed(IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 1)));
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{i} addresses in {:?}", start.elapsed());
+        }
+        assert_eq!(t.slots.len(), SLOTS);
+        assert!(t.throttled(brute), "pushed out by addresses tried once");
+        let net = |last: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0xffff, 0, 0, 0, last));
+        for i in 0..FAILS_PER_MINUTE {
+            assert!(!t.throttled(net(9)));
+            t.failed(net(i as u16));
+        }
+        assert!(t.throttled(net(9)), "another address of the same /64");
+        assert!(!t.throttled("198.51.100.201".parse().unwrap()));
     }
 }
