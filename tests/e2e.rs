@@ -1759,6 +1759,10 @@ site a.test {{
     }}
     route ~ \.php(/|$) {{ php php }}
     route /scgi/ {{ scgi 127.0.0.1:{scgi} }}
+    route /unlimited/ {{
+        max-body 0
+        scgi 127.0.0.1:{scgi}
+    }}
     route /uwsgi/ {{ uwsgi 127.0.0.1:{uwsgi} }}
 }}
 "#
@@ -1791,6 +1795,16 @@ site a.test {{
     let r = ask("PUT", "/uwsgi/z", "u-body").await.unwrap();
     assert_eq!(r.status(), 202);
     assert_eq!(text(r).await, "/uwsgi/z||hdr|u-body");
+    // A body past 16 MB: 413 with no max-body (it is held in memory), passed with `max-body 0`.
+    let big = Bytes::from(vec![b'x'; (16 << 20) + 1]);
+    for (path, status) in [("/scgi/big", 413), ("/unlimited/big", 200)] {
+        let r = Request::post(format!("https://a.test{path}")).body(Full::new(big.clone()).map_err(|e| match e {}).boxed()).unwrap();
+        let r = c.send_request(r).await.unwrap();
+        assert_eq!(r.status(), status, "{path}");
+        if status == 200 {
+            assert_eq!(text(r).await.len(), "/unlimited/big|1||".len() + big.len());
+        }
+    }
 }
 
 /// cache: kept, served again, bypassed, not kept with a cookie, stale on failure, still there
@@ -1811,12 +1825,24 @@ async fn cache() {
                     let n = h2.fetch_add(1, Ordering::SeqCst) + 1;
                     let bad = s2.load(Ordering::SeqCst);
                     async move {
+                        let ae = req.headers().get("accept-encoding").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
                         let mut r = Response::new(Full::new(Bytes::from(format!("n={n} {}", req.uri().path()))));
                         if bad {
                             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
                         }
                         if req.uri().path() == "/cookie" {
                             r.headers_mut().insert("set-cookie", "a=1".parse().unwrap());
+                        }
+                        // A gzip backend's answer, by Accept-Encoding (named, not encoded).
+                        if req.uri().path() == "/enc" {
+                            *r.body_mut() = Full::new(Bytes::from(format!("n={n} ae={ae}")));
+                            r.headers_mut().insert("vary", "Accept-Encoding".parse().unwrap());
+                            if ae.contains("gzip") {
+                                r.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
+                            }
+                        }
+                        if req.uri().path() == "/lang" {
+                            r.headers_mut().insert("vary", "Accept-Language".parse().unwrap());
                         }
                         Ok::<_, Infallible>(r)
                     }
@@ -1888,6 +1914,35 @@ site a.test {{
     assert_eq!(get(&mut c, "/cookie").await.0, "MISS");
     // No cache there: no header.
     assert_eq!(get(&mut c, "/none/x").await.0, "");
+    // Vary: Accept-Encoding: kept by the request's encodings, each its own answer.
+    async fn get_ae(c: &mut hyper::client::conn::http2::SendRequest<ClientBody>, path: &str, ae: &str) -> (String, String) {
+        let mut req = Request::get(format!("https://a.test{path}")).body(empty()).unwrap();
+        if !ae.is_empty() {
+            req.headers_mut().insert("accept-encoding", ae.parse().unwrap());
+        }
+        let r = c.send_request(req).await.unwrap();
+        let x = r.headers().get("x-cache").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        (x, text(r).await)
+    }
+    let gz = get_ae(&mut c, "/enc", "gzip").await;
+    assert_eq!(gz.0, "MISS");
+    let plain = get_ae(&mut c, "/enc", "").await;
+    assert_eq!(plain.0, "MISS", "another encoding, another answer: {plain:?}");
+    for (ae, first) in [("gzip", &gz.1), ("", &plain.1)] {
+        let mut got = (String::new(), String::new());
+        for _ in 0..50 {
+            got = get_ae(&mut c, "/enc", ae).await;
+            if got.0 == "HIT" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((got.0.as_str(), &got.1), ("HIT", first), "Accept-Encoding: {ae:?}");
+    }
+    // Vary by anything else: not kept.
+    assert_eq!(get(&mut c, "/lang").await.0, "MISS");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(get(&mut c, "/lang").await.0, "MISS");
     // Stale: past its second, the server failing.
     assert_eq!(get(&mut c, "/short/s").await.0, "MISS");
     tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -3159,5 +3214,461 @@ async fn h3_headers_coming_at_the_idle_end_are_answered() {
     s.finish().unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(4096)).await.expect("in time").expect("answered");
     assert!(!got.is_empty());
+    drop(p);
+}
+
+/// A request written as it is over TLS with this SNI: the status line and the body.
+async fn tls_raw(port: u16, sni: &str, req: &[u8]) -> (String, String) {
+    let mut t = tls(port, sni, "http/1.1", b"").await.unwrap();
+    // A server may answer before the whole request is in (413 for a body too large) and close:
+    // what it answered is read all the same.
+    let _ = t.write_all(req).await;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (head.lines().next().unwrap_or("").to_string(), body.to_string())
+}
+
+/// A backend that reads the whole body and says how long it was.
+async fn body_counter() -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", free_port())).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else { continue };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let n = req.into_body().collect().await.map(|b| b.to_bytes().len()).unwrap_or(0);
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!("body={n}")))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    port
+}
+
+/// The attacks of the security audit, each closed: a site that asks for client certificates
+/// named on another site's handshake (421); rules on paths stepped around with %XX, `//`, `.`
+/// and `..`; a chunked body past max-body; two Host headers; too many bad passwords (429).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audits_attacks_stay_closed() {
+    let site = fake_site().await;
+    let counter = body_counter().await;
+    let (https, plain) = (free_port(), free_port());
+    let dir = std::env::temp_dir().join(format!("argentum-audit-{}", free_port()));
+    let www = dir.join("www");
+    std::fs::create_dir_all(www.join(".git")).unwrap();
+    std::fs::write(www.join(".git/config"), "SECRET-GIT").unwrap();
+    std::fs::write(www.join(".env"), "SECRET-ENV").unwrap();
+    std::fs::write(www.join("index.html"), "home").unwrap();
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |b: &[u8]| www.join(std::ffi::OsStr::from_bytes(b));
+        std::fs::write(name(b"x\xff"), "raw-ff").unwrap();
+        std::fs::write(www.join("y\u{FFFD}"), "utf8-fffd").unwrap();
+        std::fs::create_dir_all(name(b"d\xfe")).unwrap();
+        std::fs::write(name(b"d\xfe").join("index.html"), "dir-fe").unwrap();
+        std::fs::create_dir_all(www.join("caf\u{e9}")).unwrap();
+        std::fs::create_dir_all(www.join("tf").join(std::ffi::OsStr::from_bytes(b"e\xff"))).unwrap();
+    }
+    let ca = dir.join("ca.pem");
+    {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        std::fs::write(&ca, p.self_signed(&KeyPair::generate().unwrap()).unwrap().pem()).unwrap();
+    }
+    let hash = "$2y$04$OMxbjF3Q4XmA7pM7Zx0NUOPkOW5h1Yn7Pp9yS9c0fM6wCw0x0aZyu";
+    let p = run_conf(
+        &format!(
+            r#"
+listen {https}
+listen {plain} http
+tls CERT KEY
+site plain.test {{
+    http {plain}
+    respond 200 "plain"
+}}
+site open.test {{
+    root {w}
+    route ~ /\. {{ deny all }}
+    route /al/ {{ alias {w}/ }}
+    route /tf/ {{ files; try $uri $uri/ =404 }}
+}}
+site mtls.test {{
+    client-ca {ca} required
+    respond 200 "SECRET-MTLS"
+}}
+site deny.test {{
+    route /private* {{ deny all }}
+    route /swap/ {{ proxy 127.0.0.1:{site}/v2/ }}
+    proxy 127.0.0.1:{site}
+}}
+site body.test {{
+    max-body 1k
+    proxy 127.0.0.1:{counter}
+}}
+site auth.test {{
+    basic-auth "r" {{
+        u {hash}
+    }}
+    respond 200 "in"
+}}
+"#,
+            w = www.display(),
+            ca = ca.display()
+        ),
+        "",
+        Some(https),
+    );
+    let get = |sni: &'static str, host: &'static str, path: &'static str| async move { tls_raw(https, sni, format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await };
+    // mTLS: the handshake of a site that asks nothing, the Host (or the absolute URI) of one that does.
+    assert!(get("open.test", "mtls.test", "/").await.0.contains(" 421 "));
+    assert!(get("open.test", "open.test", "https://mtls.test/").await.0.contains(" 421 "));
+    assert!(get("mtls.test", "mtls.test", "/").await.0.contains(" 400 "));
+    // Hidden files: the rule holds for every spelling of the path.
+    for path in ["/.git/config", "/%2egit/config", "/%2Eenv", "/x/../.env", "//.env"] {
+        let (status, body) = get("open.test", "open.test", path).await;
+        assert!(status.contains(" 403 ") && !body.contains("SECRET"), "{path}: {status} {body}");
+    }
+    // Encoded twice: a name with a percent sign in it, not the hidden directory.
+    assert!(get("open.test", "open.test", "/%252egit/config").await.0.contains(" 404 "));
+    // A denied prefix before a backend.
+    for path in ["/private/x", "/%70rivate/x", "//private/x", "/./private/x", "/pub/../private/x"] {
+        assert!(get("deny.test", "deny.test", path).await.0.contains(" 403 "), "{path}");
+    }
+    // Above the root, a NUL, or an escape that is not two hex digits: 400.
+    for path in ["/../etc/passwd", "/a%00b", "/%2e%2e/x", "/a%2", "/a%+2", "/a%zz"] {
+        assert!(get("deny.test", "deny.test", path).await.0.contains(" 400 "), "{path}");
+    }
+    // Bytes that are not UTF-8: a path like any other, as nginx and Caddy have it. Not a file;
+    // to the backend as it came, or with a location's prefix swapped, the bytes escaped again.
+    assert!(get("open.test", "open.test", "/%ff").await.0.contains(" 404 "));
+    // A file is opened by its own bytes, as nginx does: `/x%ff` and `/x%fe` are two names, and
+    // neither is the file whose name has U+FFFD in it.
+    let file = |path: &'static str| async move {
+        let (status, body) = get("open.test", "open.test", path).await;
+        (status.split(' ').nth(1).unwrap_or("").to_string(), body)
+    };
+    assert_eq!(file("/x%ff").await, ("200".into(), "raw-ff".into()));
+    assert_eq!(file("/x%fe").await.0, "404");
+    assert_eq!(file("/y%EF%BF%BD").await, ("200".into(), "utf8-fffd".into()));
+    assert_eq!(file("/y%ff").await.0, "404");
+    assert_eq!(file("/d%fe/").await, ("200".into(), "dir-fe".into()));
+    assert_eq!(file("/d%ff/").await.0, "404");
+    // A directory without its slash: a 301 whose Location is its path escaped, the request's own
+    // bytes, the arguments kept; a name that is not ASCII has one too.
+    let moved = |path: &'static str| async move {
+        let mut t = tls(https, "open.test", "http/1.1", b"").await.unwrap();
+        t.write_all(format!("GET {path} HTTP/1.1\r\nHost: open.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split(' ').nth(1).unwrap_or("").to_string();
+        let to = text.lines().find(|l| l.to_ascii_lowercase().starts_with("location: ")).map(|l| l[10..].to_string()).unwrap_or_default();
+        (status, to)
+    };
+    for (path, to) in [("/d%fe", "/d%FE/"), ("/d%fe?x=1&y", "/d%FE/?x=1&y"), ("/caf%C3%A9", "/caf%C3%A9/"), ("/al/d%fe", "/al/d%FE/"), ("/tf/e%ff", "/tf/e%FF/"), ("/tf", "/tf/")] {
+        assert_eq!(moved(path).await, ("301".to_string(), to.to_string()), "{path}");
+    }
+    let seen = |path: &'static str| async move {
+        let mut t = tls(https, "deny.test", "http/1.1", b"").await.unwrap();
+        t.write_all(format!("GET {path} HTTP/1.1\r\nHost: deny.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), t.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split(' ').nth(1).unwrap_or("").to_string();
+        let path = text.lines().find(|l| l.to_ascii_lowercase().starts_with("x-seen-path: ")).map(|l| l[13..].to_string()).unwrap_or_default();
+        (status, path)
+    };
+    assert_eq!(seen("/api/%ff").await, ("200".into(), "/api/%ff".into()));
+    assert_eq!(seen("/swap/%ff/x").await, ("200".into(), "/v2/%FF/x".into()));
+    // What the backend gets is the path as matched.
+    let (status, _) = get("deny.test", "deny.test", "/pub/./a//b").await;
+    assert!(status.contains(" 200 "), "{status}");
+    // max-body holds for a chunked body too.
+    let big = "x".repeat(200_000);
+    let chunked = format!("POST / HTTP/1.1\r\nHost: body.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{big}\r\n0\r\n\r\n", big.len());
+    assert!(tls_raw(https, "body.test", chunked.as_bytes()).await.0.contains(" 413 "));
+    let (status, body) = tls_raw(https, "body.test", b"POST / HTTP/1.1\r\nHost: body.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+    assert!(status.contains(" 200 ") && body == "body=5", "{status} {body}");
+    // Two Host headers.
+    assert!(tls_raw(https, "open.test", b"GET / HTTP/1.1\r\nHost: open.test\r\nHost: mtls.test\r\nConnection: close\r\n\r\n").await.0.contains(" 400 "));
+    // And on a plain HTTP port, a site's or the redirect's.
+    for second in ["plain.test", "open.test"] {
+        let got = raw(plain, format!("GET / HTTP/1.1\r\nHost: plain.test\r\nHost: {second}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        assert!(got.starts_with(b"HTTP/1.1 400"), "{second}: {}", String::from_utf8_lossy(&got));
+    }
+    assert!(raw(plain, b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n").await.ends_with(b"plain"));
+    // Bad passwords: after ten in a minute, 429 without a hash checked.
+    let bad = "GET / HTTP/1.1\r\nHost: auth.test\r\nAuthorization: Basic dTp3cm9uZw==\r\nConnection: close\r\n\r\n";
+    let mut last = String::new();
+    for _ in 0..12 {
+        last = tls_raw(https, "auth.test", bad.as_bytes()).await.0;
+    }
+    assert!(last.contains(" 429 "), "{last}");
+    drop(p);
+}
+
+/// What a TLS port answers to a GET after these bytes, with these headers: the status and the
+/// body.
+async fn tls_get_with(port: u16, name: &str, prefix: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
+    let mut c = h1_client(port, name, prefix).await;
+    let mut req = Request::get("/").header("host", name);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = c.send_request(req.body(empty()).unwrap()).await.unwrap();
+    let status = r.status().as_u16();
+    (status, text(r).await)
+}
+
+/// This machine's address that is not loopback, if it has one (no packet is sent).
+fn outside_addr() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+/// `trust` and `client-ip-from` go by the peer a PROXY header's sender vouches for: a local hop
+/// (or a network of `proxy-protocol`) names the client, and that client is who is trusted, or
+/// not, and who is local, or not. A header from anyone on a port without networks names the
+/// client, but no trust comes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_goes_by_the_peer_a_proxy_header_vouches_for() {
+    let (tls, pp, plain, open) = (free_port(), free_port(), free_port(), free_port());
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls}
+listen 127.0.0.1:{pp} proxy-protocol
+listen 127.0.0.1:{plain} http proxy-protocol
+listen {open} http proxy-protocol
+tls CERT KEY
+trust 192.0.2.0/24
+client-ip-header X-Forwarded-For
+site cip.test {{
+    http {plain} {open}
+    client-ip-from X-Real-IP
+    deny 203.0.113.0/24
+    respond 200 "ip=$remote_addr"
+}}
+site who.test {{
+    http {plain} {open}
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    let server: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let pp_from = |c: &str| proxy_header(1, format!("{c}:40000").parse().unwrap(), server);
+    let plain_get = |port: u16, pp: Vec<u8>, host: &'static str, hdr: &'static str| async move {
+        let mut req = pp;
+        req.extend_from_slice(format!("GET / HTTP/1.1\r\nHost: {host}\r\n{hdr}\r\nConnection: close\r\n\r\n").as_bytes());
+        let got = String::from_utf8_lossy(&raw(port, &req).await).into_owned();
+        let status = got.split(' ').nth(1).unwrap_or("").to_string();
+        (status, got.rsplit("\r\n\r\n").next().unwrap_or("").to_string())
+    };
+    // A client a local hop names is not local: its own X-Real-IP is not believed, its address
+    // is denied.
+    let (status, _) = tls_get_with(pp, "cip.test", &pp_from("203.0.113.5"), &[("x-real-ip", "198.51.100.8")]).await;
+    assert_eq!(status, 403, "TLS port behind a local hop");
+    assert_eq!(plain_get(plain, pp_from("203.0.113.5"), "cip.test", "X-Real-IP: 198.51.100.8").await.0, "403", "plain port behind a local hop");
+    // The local hop itself, no header: believed.
+    assert_eq!(tls_get_with(tls, "cip.test", b"", &[("x-real-ip", "198.51.100.8")]).await, (200, "ip=198.51.100.8".into()));
+    // A CDN of `trust` that a local balancer names: its X-Forwarded-For names the client.
+    assert_eq!(tls_get_with(pp, "who.test", &pp_from("192.0.2.10"), &[("x-forwarded-for", "198.51.100.7")]).await, (200, "ip=198.51.100.7".into()));
+    assert_eq!(plain_get(plain, pp_from("192.0.2.10"), "who.test", "X-Forwarded-For: 198.51.100.7").await.1, "ip=198.51.100.7");
+    // A client outside `trust`: its own X-Forwarded-For is not believed.
+    assert_eq!(tls_get_with(pp, "who.test", &pp_from("203.0.113.5"), &[("x-forwarded-for", "198.51.100.7")]).await, (200, "ip=203.0.113.5".into()));
+    // The audit's attack: from an outside address to a port that takes the header from anyone,
+    // a header naming an address of `trust`. The client is who it names; the trust is not.
+    match outside_addr() {
+        Some(me) => {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind(SocketAddr::new(me, 0)).unwrap();
+            let mut c = s.connect(SocketAddr::new(me, open)).await.unwrap();
+            let mut req = pp_from("192.0.2.10");
+            req.extend_from_slice(b"GET / HTTP/1.1\r\nHost: who.test\r\nX-Forwarded-For: 198.51.100.7\r\nConnection: close\r\n\r\n");
+            c.write_all(&req).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            let got = String::from_utf8_lossy(&out).into_owned();
+            assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("ip=192.0.2.10"), "{got}");
+        }
+        None => eprintln!("no address but loopback: the open port's case is not tried"),
+    }
+    drop(p);
+}
+
+/// A GET over TLS (HTTP/1.1) on a connection already made, after these bytes, with these
+/// headers: the status and the body.
+async fn get_over<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(mut io: T, name: &str, prefix: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    io.write_all(prefix).await.unwrap();
+    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from(name.to_string()).unwrap(), io).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(t)).await.unwrap();
+    tokio::spawn(conn);
+    let mut req = Request::get("/").header("host", name);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = send.send_request(req.body(empty()).unwrap()).await.unwrap();
+    let status = r.status().as_u16();
+    (status, text(r).await)
+}
+
+/// A TCP connection from this address to its own port (a socket just made may not listen yet).
+async fn connect_from(src: std::net::IpAddr, port: u16) -> TcpStream {
+    for _ in 0..50 {
+        let s = if src.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }.unwrap();
+        s.bind(SocketAddr::new(src, 0)).unwrap();
+        match s.connect(SocketAddr::new(src, port)).await {
+            Ok(c) => return c,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    panic!("{src}:{port} does not answer")
+}
+
+/// A client a PROXY header names is never this machine's own, whatever address it is given;
+/// and a stream relay with accept-proxy passes on only an address it checked (from
+/// `proxy-protocol from` or this machine), else the connection's own: Argentum's TLS port
+/// trusts the relay, as it trusts every local hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_names_no_local_client_and_a_relay_launders_nothing() {
+    let (tls, relay) = (free_port(), free_port());
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls} proxy-protocol optional
+tls CERT KEY
+trust 192.0.2.0/24
+client-ip-header X-Forwarded-For
+stream {relay} accept-proxy to self send-proxy v2
+site cip.test {{
+    client-ip-from X-Real-IP
+    deny 203.0.113.0/24
+    respond 200 "ip=$remote_addr"
+}}
+site who.test {{
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    let server: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let pp = |c: &str| proxy_header(1, format!("{c}:40000").parse().unwrap(), server);
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let real = [("x-real-ip", "198.51.100.8")];
+    let xff = [("x-forwarded-for", "198.51.100.7")];
+    // This machine, no header: its X-Real-IP is believed.
+    assert_eq!(get_over(connect_from(lo, tls).await, "cip.test", b"", &real).await, (200, "ip=198.51.100.8".into()));
+    // A header naming 127.0.0.1 (a local hop's, a balancer's): not local, X-Real-IP not believed.
+    assert_eq!(get_over(connect_from(lo, tls).await, "cip.test", &pp("127.0.0.1"), &real).await, (200, "ip=127.0.0.1".into()));
+    // Through the relay from this machine: the client it names goes on, trusted where `trust`
+    // says (a CDN), denied where `deny` says.
+    assert_eq!(get_over(connect_from(lo, relay).await, "who.test", &pp("192.0.2.10"), &xff).await, (200, "ip=198.51.100.7".into()));
+    assert_eq!(get_over(connect_from(lo, relay).await, "cip.test", &pp("203.0.113.5"), &real).await.0, 403);
+    // Through the relay from outside, where no `proxy-protocol from` takes it: what the header
+    // claims stays behind; the relay names the connection's own address.
+    match outside_addr() {
+        Some(me) => {
+            let ip = format!("ip={me}");
+            assert_eq!(get_over(connect_from(me, relay).await, "who.test", &pp("192.0.2.10"), &xff).await, (200, ip.clone()), "trust bought through the relay");
+            assert_eq!(get_over(connect_from(me, relay).await, "cip.test", &pp("127.0.0.1"), &real).await, (200, ip), "local bought through the relay");
+        }
+        None => eprintln!("no address but loopback: the relay's outside case is not tried"),
+    }
+    drop(p);
+}
+
+/// A Unix socket's client has no address: a stream into the TLS port sends LOCAL (v2) or
+/// UNKNOWN (v1), which names nobody, and the connection is this machine's own, as behind
+/// nginx's `listen unix:`; not a client at 0.0.0.0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_relay_names_nobody() {
+    let tls = free_port();
+    let p = run_conf(
+        &format!(
+            r#"
+http off
+listen {tls} proxy-protocol optional
+tls CERT KEY
+stream unix:DIR/v2.sock to self send-proxy v2
+stream unix:DIR/v1.sock to self send-proxy v1
+site cip.test {{
+    client-ip-from X-Real-IP
+    respond 200 "ip=$remote_addr"
+}}
+"#
+        ),
+        "",
+        Some(tls),
+    );
+    for v in ["v1", "v2"] {
+        let path = p.dir.join(format!("{v}.sock"));
+        let mut io = None;
+        for _ in 0..50 {
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(c) => {
+                    io = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let got = get_over(io.expect("the socket"), "cip.test", b"", &[("x-real-ip", "198.51.100.8")]).await;
+        assert_eq!(got, (200, "ip=198.51.100.8".into()), "{v}");
+    }
+    drop(p);
+}
+
+/// A ClientHello (or a PROXY header) that comes in two segments with a gap between them is
+/// answered as soon as its last part is in, not when a sleep in between ends: a post-quantum
+/// hello spans segments, and a lost one comes later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_in_parts_is_answered_when_its_last_part_comes() {
+    let (tls, pp) = (free_port(), free_port());
+    let p = run_conf(&format!("http off\nlisten {tls}\nlisten 127.0.0.1:{pp} proxy-protocol\ntls CERT KEY\nsite a.test {{\n    respond 200 \"ok\"\n}}\n"), "", Some(tls));
+    let hello = client_hello("a.test");
+    let pph = proxy_header(1, "203.0.113.5:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+    // From the last part sent to the server's first byte, the median of a few.
+    async fn answered(port: u16, first: &[u8], last: &[u8], gap: Duration) -> Duration {
+        let mut took = Vec::new();
+        for _ in 0..5 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.set_nodelay(true).unwrap();
+            s.write_all(first).await.unwrap();
+            tokio::time::sleep(gap).await;
+            let t0 = std::time::Instant::now();
+            s.write_all(last).await.unwrap();
+            let mut b = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b)).await.expect("answered in time").unwrap();
+            took.push(t0.elapsed());
+        }
+        took.sort();
+        took[2]
+    }
+    let mut rest = pph[3..].to_vec();
+    rest.extend_from_slice(&hello);
+    for gap in [50, 150, 400] {
+        let gap = Duration::from_millis(gap);
+        let h = answered(tls, &hello[..100], &hello[100..], gap).await;
+        assert!(h < Duration::from_millis(30), "a hello split {gap:?} apart answered {h:?} after its last part");
+        // Cut inside "PROXY": before a reader can tell v1 from v2, where it peeks.
+        let h = answered(pp, &pph[..3], &rest, gap).await;
+        assert!(h < Duration::from_millis(30), "a PROXY header split {gap:?} apart answered {h:?} after its last part");
+    }
     drop(p);
 }

@@ -558,7 +558,7 @@ struct Scope {
     auth_set: Vec<(String, String)>,
     limit_req: Vec<LimitReq>,
     limit_conn: Vec<LimitConn>,
-    max_body: u64,
+    max_body: Option<u64>,
     error_pages: Vec<(Vec<u16>, Option<u16>, String)>,
     errors_fresh: bool,
     mirrors: Vec<String>,
@@ -959,7 +959,7 @@ impl P {
                 s.limit_conn.retain(|x| x.zone != l.zone);
                 s.limit_conn.push(l);
             }
-            "max-body" => s.max_body = size_of(d, d.arg(0).unwrap_or(""))?,
+            "max-body" => s.max_body = Some(size_of(d, d.arg(0).unwrap_or(""))?),
             "error-page" => {
                 if d.arg(0) == Some("off") {
                     s.error_pages.clear();
@@ -3061,7 +3061,7 @@ stream 9443 accept-proxy {
         assert_eq!(api.limit_conn[0].status, 429);
         assert_eq!(api.access.len(), 2);
         assert!(api.auth.is_some());
-        assert_eq!(api.max_body, 10 << 20);
+        assert_eq!(api.max_body, Some(10 << 20));
         assert!(api.add_headers.iter().any(|(k, _)| k == "X-Frame-Options"));
         let sub = s.routes.handles.iter().map(|h| &h.routes.proxies[0]).find(|p| !p.sub_filters.is_empty()).unwrap();
         assert!(!sub.sub_filter_once && sub.internal && sub.sub_filter_types.len() == 2);

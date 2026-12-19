@@ -32,8 +32,10 @@ pub async fn read_header(s: &mut TcpStream, wait: Duration) -> io::Result<Header
 async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
     // Enough of the start to tell: "PROXY" (v1), the v2 signature, or a TLS record (no header).
     let mut head = [0u8; 12];
+    let mut n = 0;
     loop {
-        let n = s.peek(&mut head).await?;
+        // A part of a header waits for the rest as a read does (sni::peek_more).
+        n = crate::sni::peek_more(s, &mut head, n).await?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -51,8 +53,6 @@ async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
         if maybe_v2 && n >= 12 {
             return read_v2(s).await;
         }
-        // A part of a header: wait for the rest.
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -149,6 +149,16 @@ pub fn header(version: u8, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
     out
 }
 
+/// The header naming nobody, version 1 (UNKNOWN) or 2 (LOCAL): for a client without an address.
+pub fn local(version: u8) -> Vec<u8> {
+    if version == 1 {
+        return b"PROXY UNKNOWN\r\n".to_vec();
+    }
+    let mut out = V2_SIG.to_vec();
+    out.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+    out
+}
+
 fn canon(a: SocketAddr) -> SocketAddr {
     SocketAddr::new(crate::config::canon(a.ip()), a.port())
 }
@@ -205,11 +215,14 @@ mod tests {
         assert_eq!(&rest, b"\x16\x03\x01hello");
         // LOCAL and UNKNOWN: a header, that names nobody.
         assert_eq!(through(b"PROXY UNKNOWN\r\n").await.0, Header::Local);
-        let mut local = V2_SIG.to_vec();
-        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
-        let (got, rest) = through(&local).await;
+        let mut v2 = V2_SIG.to_vec();
+        v2.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        let (got, rest) = through(&v2).await;
         assert_eq!(got, Header::Local);
         assert_eq!(&rest, b"\x16\x03\x01hello");
+        // The ones sent for a client without an address.
+        assert_eq!(local(2), v2);
+        assert_eq!(through(&local(1)).await.0, Header::Local);
         // A v2 header over a Unix socket (Xray's xver from a socket): the same.
         let mut unix = V2_SIG.to_vec();
         unix.extend_from_slice(&[0x21, 0x31, 0, 216]);

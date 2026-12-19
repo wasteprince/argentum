@@ -184,7 +184,7 @@ pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http
                     let mut s = s;
                     let cfg = routes.load_full();
                     // `listen 8080 http proxy-protocol`: the balancer's header first, as on TLS ports.
-                    let peer = match front_client(&cfg.cfg, &mut s, peer, local).await {
+                    let (peer, by, local_peer) = match front_client(&cfg.cfg, &mut s, peer, local).await {
                         Ok(Some(c)) => c,
                         Ok(None) => return,
                         Err(e) => {
@@ -192,11 +192,12 @@ pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http
                             return;
                         }
                     };
+                    let trusted = crate::config::trusts(&cfg.cfg.front.trusted, by);
                     drop(cfg);
-                    let conn = Arc::new(crate::proxy::Conn { peer, local, trusted: false, sni: None, client_cert: None });
+                    let conn = Arc::new(crate::proxy::Conn { peer, local, trusted, local_peer, sni: None, client_cert: None });
                     // HTTP/1.1, and HTTP/2 without TLS (h2c) for those who ask for it.
-                    let mut b = auto::Builder::new(TokioExecutor::new());
-                    b.http1().timer(TokioTimer::new()).title_case_headers(true).header_read_timeout(None);
+                    // The same limits as on TLS ports (header size, h2c streams and windows).
+                    let b = builder(true, true, &crate::tuning::get());
                     let busy = crate::busy::Busy::new(None);
                     let held = busy.clone();
                     let once = crate::tuning::get().idle_timeout.is_zero();
@@ -338,29 +339,34 @@ fn notsent_lowat(s: &TcpStream, bytes: usize) {
 }
 
 /// The client of a connection: its peer, or whom the PROXY header of the balancer in front names
-/// where the port takes one. None: closed without a word (no header where the port must have
-/// one, a broken one, none in time, or the peer gone).
-async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Option<SocketAddr>, String> {
+/// where the port takes one; the address `trust` is matched against (config::trust_peer); and
+/// whether the connection is this machine's own (config::is_local). None: closed without a word
+/// (no header where the port must have one, a broken one, none in time, or the peer gone).
+async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Option<(SocketAddr, std::net::IpAddr, bool)>, String> {
     let peer_ip = crate::config::canon(peer.ip());
     let client = SocketAddr::new(peer_ip, peer.port());
+    let alone = Ok(Some((client, peer_ip, crate::config::is_local(peer_ip, None))));
     // Port 0 in the config: the Unix sockets' own TLS port.
     let own = crate::sockets::OWN_PORT.load(std::sync::atomic::Ordering::Relaxed);
-    let Some(required) = cfg.proxy_protocol_at(local.port(), own) else { return Ok(Some(client)) };
+    let Some(required) = cfg.proxy_protocol_at(local.port(), own) else { return alone };
     let front = &cfg.front;
     let allow = front.proxy_protocol.as_deref().unwrap_or_default();
     // A header from a network the config does not take it from is read (where the port must have
     // one) but not believed.
     let believed = allow.is_empty() || allow.iter().any(|n| n.contains(peer_ip));
     if !believed && !required {
-        return Ok(Some(client));
+        return alone;
     }
     let wait = if front.proxy_timeout_ms > 0 { Duration::from_millis(front.proxy_timeout_ms) } else { crate::tuning::get().proxy_protocol_timeout };
     match crate::proxyproto::read_header(s, wait).await {
-        Ok(crate::proxyproto::Header::Client(a)) if believed => Ok(Some(SocketAddr::new(crate::config::canon(a.ip()), a.port()))),
-        Ok(crate::proxyproto::Header::Client(_)) | Ok(crate::proxyproto::Header::Local) => Ok(Some(client)),
+        Ok(crate::proxyproto::Header::Client(a)) if believed => {
+            let named = crate::config::canon(a.ip());
+            Ok(Some((SocketAddr::new(named, a.port()), crate::config::trust_peer(allow, peer_ip, Some(named)), crate::config::is_local(peer_ip, Some(named)))))
+        }
+        Ok(crate::proxyproto::Header::Client(_)) | Ok(crate::proxyproto::Header::Local) => alone,
         // A prober that speaks first, as a client without a balancer would.
         Ok(crate::proxyproto::Header::Missing) if required => Ok(None),
-        Ok(crate::proxyproto::Header::Missing) => Ok(Some(client)),
+        Ok(crate::proxyproto::Header::Missing) => alone,
         // Closed before a byte (a health check, a port probe), or nothing in time.
         Err(e) if required || matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut) => Ok(None),
         Err(e) => Err(format!("{peer}: PROXY: {e}")),
@@ -372,10 +378,8 @@ async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: Op
     low_latency(&s, &crate::tuning::get());
     let local = s.local_addr().map_err(|e| e.to_string())?;
     let compiled = shared.routes.load_full();
-    let front = &compiled.cfg.front;
-    let peer_ip = crate::config::canon(peer.ip());
-    let Some(client) = front_client(&compiled.cfg, &mut s, peer, local).await? else { return Ok(()) };
-    let trusted = front.trusted.iter().any(|n| n.contains(client.ip()) || n.contains(peer_ip));
+    let Some((client, by, local_peer)) = front_client(&compiled.cfg, &mut s, peer, local).await? else { return Ok(()) };
+    let trusted = crate::config::trusts(&compiled.cfg.front.trusted, by);
     let (h1, h2) = (compiled.cfg.h1, compiled.cfg.h2);
     drop(compiled);
     // A name no site has, or none: Caddy's alert, no handshake.
@@ -420,7 +424,7 @@ async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: Op
         low_latency(tls.get_ref().0, &tn);
     }
     let client_cert = site_tls.as_ref().map(|s| Arc::new(crate::tls::client_cert(s, tls.get_ref().1.peer_certificates())));
-    let conn = Arc::new(Conn { peer: client, local, trusted, sni, client_cert });
+    let conn = Arc::new(Conn { peer: client, local, trusted, local_peer, sni, client_cert });
     let routes = shared.routes.clone();
     let alpn_h2 = match tls.get_ref().1.alpn_protocol() {
         Some(b"h2") => Some(true),

@@ -58,9 +58,9 @@ pub async fn peek(s: &TcpStream, wait: Duration) -> io::Result<Hello> {
 
 async fn peek_inner(s: &TcpStream) -> io::Result<Hello> {
     let mut buf = vec![0u8; 5 + 16384];
-    let mut last = 0;
+    let mut n = 0;
     loop {
-        let n = s.peek(&mut buf).await?;
+        n = peek_more(s, &mut buf, n).await?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -72,11 +72,40 @@ async fn peek_inner(s: &TcpStream) -> io::Result<Hello> {
             if n >= 5 + len {
                 return Ok(parse(&buf[5..5 + len]));
             }
+            // A record longer than TLS lets one be: rustls will say so.
+            if 5 + len > buf.len() {
+                return Ok(Hello::Unknown);
+            }
         }
-        if n == last {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// The start of the stream, once it holds more than the `had` bytes already seen (fewer than
+/// `buf` holds); 0 at its end. A part of a hello (or of a PROXY header) waits for the next
+/// segment as a read does, woken by the socket: neither polled every few ms (CPU for a client
+/// that sends half and waits) nor slept on (delay for one whose post-quantum hello spans
+/// segments).
+pub async fn peek_more(s: &TcpStream, buf: &mut [u8], had: usize) -> io::Result<usize> {
+    if had == 0 {
+        return s.peek(buf).await;
+    }
+    // Only the count is wanted here: what is peeked into this is never read.
+    let mut scratch = vec![std::mem::MaybeUninit::<u8>::uninit(); buf.len()];
+    loop {
+        let ready = s.ready(tokio::io::Interest::READABLE).await?;
+        // Nothing new: the readiness is cleared, and the next segment sets it again. A segment
+        // that came after it was looked at keeps it (tokio clears only what it saw).
+        let more = s.try_io(tokio::io::Interest::READABLE, || match socket2::SockRef::from(s).peek(&mut scratch)? {
+            n if n > had => Ok(()),
+            _ => Err(io::ErrorKind::WouldBlock.into()),
+        });
+        match more {
+            Ok(()) => return s.peek(buf).await,
+            // The peer has closed with the hello cut short: no more is coming.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && ready.is_read_closed() => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
         }
-        last = n;
     }
 }
 

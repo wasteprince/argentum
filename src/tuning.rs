@@ -162,6 +162,9 @@ pub struct Tuning {
     pub api_listen: Option<String>,
     /// Changes through it (servers added, weighed, drained, taken away).
     pub api_write: bool,
+    /// A file with the token every request to the API must carry (`Authorization: Bearer ...`);
+    /// needed for an API on a TCP address other than loopback.
+    pub api_token_file: Option<String>,
     /// nginx's stub_status (for collectors that read it): `unix:/path` or `host:port`; none: off.
     pub status_listen: Option<String>,
     // Stopping.
@@ -282,6 +285,7 @@ impl Default for Tuning {
             log_same_error_every: Duration::from_secs(1),
             api_listen: None,
             api_write: false,
+            api_token_file: None,
             status_listen: None,
             stop_grace: Duration::ZERO,
         }
@@ -642,6 +646,7 @@ fn apply(text: &str, mut t: Tuning) -> Result<Tuning, String> {
             }
             "api_listen" => t.api_listen = if v == "off" { None } else { Some(v.to_string()) },
             "api_write" => t.api_write = flag()?,
+            "api_token_file" => t.api_token_file = if v == "off" { None } else { Some(v.to_string()) },
             "status_listen" => t.status_listen = if v == "off" { None } else { Some(v.to_string()) },
             "stop_grace" => t.stop_grace = opt_dur()?.unwrap_or(Duration::ZERO),
             "log_same_error_every" => t.log_same_error_every = opt_dur()?.unwrap_or(Duration::ZERO),
@@ -792,6 +797,7 @@ pub fn values(t: &Tuning) -> Vec<(&'static str, String)> {
         ("log_same_error_every", show_time(Some(t.log_same_error_every))),
         ("api_listen", t.api_listen.clone().unwrap_or_else(|| "off".into())),
         ("api_write", on(t.api_write)),
+        ("api_token_file", t.api_token_file.clone().unwrap_or_else(|| "off".into())),
         ("status_listen", t.status_listen.clone().unwrap_or_else(|| "off".into())),
         ("stop_grace", if t.stop_grace.is_zero() { "0".into() } else { show_time(Some(t.stop_grace)) }),
     ]
