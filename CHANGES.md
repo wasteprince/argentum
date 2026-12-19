@@ -29,7 +29,7 @@
 - `max-body` действует на chunked, HTTP/2 и HTTP/3, а не только на `Content-Length`.
 - FastCGI/SCGI/uwsgi: тело без `max-body` — до 16 МБ, заголовки ответа FastCGI — до 1 МБ;
   заголовки с `_` в имени не передаются (как `underscores_in_headers off`).
-- Два заголовка `Host` — 400.
+- Два заголовка `Host` — 400, и на портах простого HTTP.
 - Кэш не хранит ответы с `Vary` по заголовкам запроса (кроме `Accept-Encoding` у несжатого ответа)
   и ответы на запросы с `Authorization`.
 - API: `api_token_file` (Bearer-токен), без него API на не-loopback TCP не запускается; запись —
@@ -62,7 +62,7 @@
 - `max-body` действует и на тела без `Content-Length` (chunked, HTTP/2, HTTP/3): 413.
 - FastCGI/SCGI/uwsgi: тело больше 16 МБ, если `max-body` не задан, — 413; заголовки запроса с `_`
   в имени не передаются.
-- Запрос с двумя заголовками `Host` — 400.
+- Запрос с двумя заголовками `Host` — 400 на любом порту.
 - Кэш не хранит ответы на запросы с `Authorization` и ответы с `Vary` по заголовкам запроса.
 - API: на адресе не на loopback без `api_token_file` не запускается; запись — только с
   `Content-Type: application/json` и без `Origin` и `Sec-Fetch-Site`; Unix-сокет API — с правами 600.

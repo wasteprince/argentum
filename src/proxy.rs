@@ -602,16 +602,22 @@ pub async fn handle<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<C
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let current = Current::new();
     let compiled = state.load_full();
-    // Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400).
-    if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
-        crate::log::error("request", &format!("{}: client sent duplicate host header", c.peer.ip()));
-        return Ok(own(StatusCode::BAD_REQUEST));
+    if let Some(r) = two_hosts(&req, &c) {
+        return Ok(r);
     }
     let host = host_of(&req, &c);
     let Some(site) = compiled.site(&host) else {
         return Ok(own(if nginx() { StatusCode::NOT_FOUND } else { StatusCode::OK }));
     };
     serve(&compiled, site, &c, req, true, host).await.map(|r| current.until_sent(r))
+}
+
+/// Two Host headers: which one names the site is anybody's guess between hops (RFC 9112: 400),
+/// on any port.
+fn two_hosts<B>(req: &Request<B>, c: &Conn) -> Option<Response<Body>> {
+    req.headers().get_all(header::HOST).iter().nth(1)?;
+    crate::log::error("request", &format!("{}: client sent duplicate host header", c.peer.ip()));
+    Some(own(StatusCode::BAD_REQUEST))
 }
 
 /// What the request comes to once nginx's part (scripts, locations, files, error pages) is done.
@@ -1701,6 +1707,9 @@ async fn tunnel(lease: crate::balance::Lease, slots: Vec<crate::limits::ConnSlot
 /// Port 80: everything to https, as Caddy does (308), or as the nginx.conf's `return` says.
 /// A plain HTTP port: its sites (nginx's servers without ssl), else the redirect to https.
 pub async fn plain<B: InBody>(state: Arc<arc_swap::ArcSwap<Compiled>>, c: Arc<Conn>, req: Request<B>) -> Result<Response<Body>, BoxError> {
+    if let Some(r) = two_hosts(&req, &c) {
+        return Ok(r);
+    }
     // Let's Encrypt's HTTP-01 for a certificate Argentum is issuing: before everything else.
     if req.uri().path().starts_with(crate::acme::CHALLENGE_PATH) {
         if let Some(answer) = crate::acme::http_answer(req.uri().path()) {

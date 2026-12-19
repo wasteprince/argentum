@@ -3199,7 +3199,7 @@ async fn body_counter() -> u16 {
 async fn the_audits_attacks_stay_closed() {
     let site = fake_site().await;
     let counter = body_counter().await;
-    let https = free_port();
+    let (https, plain) = (free_port(), free_port());
     let dir = std::env::temp_dir().join(format!("argentum-audit-{}", free_port()));
     let www = dir.join("www");
     std::fs::create_dir_all(www.join(".git")).unwrap();
@@ -3218,7 +3218,12 @@ async fn the_audits_attacks_stay_closed() {
         &format!(
             r#"
 listen {https}
+listen {plain} http
 tls CERT KEY
+site plain.test {{
+    http {plain}
+    respond 200 "plain"
+}}
 site open.test {{
     root {w}
     route ~ /\. {{ deny all }}
@@ -3279,6 +3284,12 @@ site auth.test {{
     assert!(status.contains(" 200 ") && body == "body=5", "{status} {body}");
     // Two Host headers.
     assert!(tls_raw(https, "open.test", b"GET / HTTP/1.1\r\nHost: open.test\r\nHost: mtls.test\r\nConnection: close\r\n\r\n").await.0.contains(" 400 "));
+    // And on a plain HTTP port, a site's or the redirect's.
+    for second in ["plain.test", "open.test"] {
+        let got = raw(plain, format!("GET / HTTP/1.1\r\nHost: plain.test\r\nHost: {second}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        assert!(got.starts_with(b"HTTP/1.1 400"), "{second}: {}", String::from_utf8_lossy(&got));
+    }
+    assert!(raw(plain, b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n").await.ends_with(b"plain"));
     // Bad passwords: after ten in a minute, 429 without a hash checked.
     let bad = "GET / HTTP/1.1\r\nHost: auth.test\r\nAuthorization: Basic dTp3cm9uZw==\r\nConnection: close\r\n\r\n";
     let mut last = String::new();
