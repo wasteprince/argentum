@@ -2582,6 +2582,99 @@ async fn stub_status_on_a_socket() {
     drop(p);
 }
 
+/// `count`: a request counts once under a variable's value, the ones a `return 444` drops too, on
+/// every protocol; an empty value counts nothing, a reload keeps the counts, and `/waf` of
+/// status_listen has them as JSON, every other path stub_status's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_counted_by_a_value() {
+    let site = fake_site().await;
+    let (tls, udp) = (free_port(), free_port());
+    // As a set of rules is written: each its state, the first that matched decides and is counted.
+    let conf = |more: &str| {
+        format!(
+            r#"http off
+listen {tls}
+listen {udp} quic
+tls CERT KEY
+map $http_x_who $st_0 {{ friend "pass friends;"; default "" }}
+map $http_x_who $st_1 {{ foe "drop foes;"; friend "drop foes;"; default "" }}
+map "$st_0$st_1" $hit {{ '~^(?<first>[^;]+);' $first; default "" }}
+map $hit $drop {{ '~^drop ' 1; default 0 }}
+site a.test {{
+    count $hit
+    if $drop {{ return 444 }}
+    route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}
+    route /old/ {{
+        count "route $http_x_n"
+        rewrite ^/old/(.*)$ /new/$1 last
+    }}
+    route /new/ {{
+        count "route again"
+        respond 200 "new"
+    }}
+    {more}
+    respond 200 "hi"
+}}
+"#
+        )
+    };
+    let p = run_conf(&conf(""), "status_listen unix:DIR/status.sock\n", Some(tls));
+    let sock = p.dir.join("status.sock");
+    let counts = || async { serde_json::from_str::<serde_json::Value>(&unix_get(&sock, "/waf").await).unwrap() };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(counts().await, serde_json::json!({"waf": {}}), "nothing yet");
+
+    // Nobody's rule: answered and not counted. The first rule that matched: let in, dropped.
+    assert_eq!(tls_text(tls, "a.test", b"", "/").await, "hi");
+    let ask = |who: &'static str| Request::get("https://a.test/").header("host", "a.test").header("x-who", who).body(empty()).unwrap();
+    let mut h2 = h2_client(tls, "a.test").await;
+    assert_eq!(h2.send_request(ask("friend")).await.unwrap().status(), 200);
+    assert!(h2.send_request(ask("foe")).await.is_err(), "dropped over HTTP/2");
+    assert!(h1_client(tls, "a.test", b"").await.send_request(ask("foe")).await.is_err(), "dropped over HTTP/1.1");
+    let mut h3 = h3_conn(udp, "a.test").await;
+    let mut s = h3.send_request(Request::get("https://a.test/").header("x-who", "foe").body(()).unwrap()).await.unwrap();
+    let _ = s.finish().await;
+    assert!(s.recv_response().await.is_err(), "dropped over HTTP/3");
+    assert_eq!(h3_get(udp, "a.test", "/", &[("x-who", "friend")]).await.0, 200);
+    let want = serde_json::json!({"waf": {"drop foes": 3, "pass friends": 2}});
+    assert_eq!(counts().await, want);
+
+    // A tunnel is one request.
+    let mut tunnel = ws_tunnel(tls).await;
+    assert!(echoes(&mut tunnel, b"ping").await);
+    assert_eq!(counts().await, want, "no rule matched it");
+
+    // Once a request, by the first count that has a value, through rewrites too.
+    let mut h1 = h1_client(tls, "a.test", b"").await;
+    let r = h1.send_request(Request::get("/old/x").header("host", "a.test").header("x-n", "1").body(empty()).unwrap()).await.unwrap();
+    assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), "new");
+    let r = h1.send_request(Request::get("/old/x").header("host", "a.test").header("x-n", "1").header("x-who", "friend").body(empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let want = serde_json::json!({"waf": {"drop foes": 3, "pass friends": 3, "route 1": 1}});
+    assert_eq!(counts().await, want);
+
+    // Every other path: stub_status, as before.
+    for path in ["/", "/waf/", "/stub_status"] {
+        assert!(unix_get(&sock, path).await.starts_with("Active connections: "), "{path}");
+    }
+
+    // A reload: the new config serves, the counts go on from where they were.
+    let text = conf("route = /after { respond 200 \"after\" }");
+    std::fs::write(p.dir.join("argentum.conf"), text.replace("CERT", &p.dir.join("fullchain.pem").display().to_string()).replace("KEY", &p.dir.join("privkey.pem").display().to_string())).unwrap();
+    signal(p.child.id(), "-HUP");
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tls_text(tls, "a.test", b"", "/after").await == "after" {
+            break;
+        }
+    }
+    assert_eq!(tls_text(tls, "a.test", b"", "/after").await, "after");
+    assert_eq!(counts().await, want, "kept over a reload");
+    assert_eq!(h2_client(tls, "a.test").await.send_request(ask("friend")).await.unwrap().status(), 200);
+    assert_eq!(counts().await["waf"]["pass friends"], 4);
+    drop(p);
+}
+
 fn signal(pid: u32, sig: &str) {
     Command::new("kill").args([sig, &pid.to_string()]).status().unwrap();
 }

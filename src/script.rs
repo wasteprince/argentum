@@ -1,6 +1,6 @@
-//! nginx's rewrite module and its variables: `set`, `if`, `rewrite`, `return`, `break` run in
-//! order (in the server, then in the location found), and `map` and `geo` make variables of other
-//! variables, worked out when a request first asks for them.
+//! nginx's rewrite module and its variables: `set`, `if`, `rewrite`, `return`, `break` (and
+//! `count`, Argentum's own) run in order (in the server, then in the location found), and `map`
+//! and `geo` make variables of other variables, worked out when a request first asks for them.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -26,6 +26,8 @@ pub enum Op {
     Return(Respond),
     /// `break`: the rest of the script is skipped, the location stays.
     Break,
+    /// `count value`: the request is counted under the value (counts.rs).
+    Count(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -413,11 +415,13 @@ pub struct Env<'a> {
     pub uri: String,
     pub args: Option<String>,
     depth: usize,
+    /// A `count` took the request: the others leave it, and so does the same one run again.
+    counted: bool,
 }
 
 impl<'a> Env<'a> {
     pub fn new(defs: &'a Defs, builtin: &'a dyn Builtin, uri: String, args: Option<String>) -> Env<'a> {
-        Env { user: HashMap::new(), defs, builtin, uri, args, depth: 0 }
+        Env { user: HashMap::new(), defs, builtin, uri, args, depth: 0, counted: false }
     }
 
     /// A variable's value.
@@ -597,6 +601,13 @@ impl<'a> Env<'a> {
                     }
                 }
                 Op::Break => return Outcome::Stop,
+                Op::Count(v) => {
+                    if !self.counted {
+                        let v = self.render(v);
+                        self.counted = !v.is_empty();
+                        crate::counts::COUNTS.add(&v);
+                    }
+                }
                 Op::Return(r) => return Outcome::Answer(Respond { code: r.code, text: self.render(&r.text) }),
                 Op::Rewrite { re, to, flag } => {
                     let uri = self.uri.clone();

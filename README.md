@@ -162,7 +162,7 @@ site vpn.example.com {
 сертификаты; HTTP/1.1, HTTP/2, HTTP/3.
 
 **Маршрутизация.** Сайты и маршруты `=`, `^`, регулярные выражения и префиксы в порядке nginx;
-`match` по методу, заголовку, хосту и пути; `set`, `if`, `rewrite`, `return`, `map`, `geo`,
+`match` по методу, заголовку, хосту и пути; `set`, `if`, `rewrite`, `return`, `count`, `map`, `geo`,
 `split`; переменные nginx.
 
 **Проксирование.** HTTP/1.1, h2c, TLS, unix-сокеты, WebSocket, gRPC. Группы серверов с

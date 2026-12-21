@@ -516,12 +516,17 @@ pub fn stub_status() -> String {
     format!("Active connections: {open} \nserver accepts handled requests\n {accepted} {handled} {} \nReading: 0 Writing: {current} Waiting: {} \n", crate::proxy::REQUESTS.load(Relaxed), open.saturating_sub(current))
 }
 
-/// stub_status where settings.conf's status_listen says, for any path: a Unix socket anyone may
-/// open (0666), one left by a process that did not stop cleanly taken away first.
+/// stub_status where settings.conf's status_listen says, for any path but `/waf`, which has the
+/// counts of `count` as JSON: a Unix socket anyone may open (0666), one left by a process that did
+/// not stop cleanly taken away first.
 pub fn start_status(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
-    listen(rt, "status_listen", at, Some(0o666), |_req| async {
-        let mut r = Response::new(Full::new(Bytes::from(stub_status())));
-        r.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain"));
+    listen(rt, "status_listen", at, Some(0o666), |req| async move {
+        let (text, kind) = match req.uri().path() {
+            "/waf" => (crate::counts::COUNTS.json(), "application/json"),
+            _ => (stub_status(), "text/plain"),
+        };
+        let mut r = Response::new(Full::new(Bytes::from(text)));
+        r.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(kind));
         Ok::<_, std::convert::Infallible>(r)
     })
 }

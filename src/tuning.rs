@@ -162,7 +162,8 @@ pub struct Tuning {
     pub api_listen: Option<String>,
     /// Changes through it (servers added, weighed, drained, taken away).
     pub api_write: bool,
-    /// nginx's stub_status (for collectors that read it): `unix:/path` or `host:port`; none: off.
+    /// nginx's stub_status (for collectors that read it), and the counts of `count` at `/waf`:
+    /// `unix:/path` or `host:port`; none: off.
     pub status_listen: Option<String>,
     // Stopping.
     /// On SIGTERM: no new connections, the open ones have this long to end; zero: at once.

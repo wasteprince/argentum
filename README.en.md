@@ -166,7 +166,7 @@ HTTP/3 is enabled, so Hysteria can share the port.
 certificates; HTTP/1.1, HTTP/2, HTTP/3.
 
 **Routing.** Sites and routes with `=`, `^`, regular expressions and prefixes, matched in nginx's
-order; `match` on method, header, host and path; `set`, `if`, `rewrite`, `return`, `map`, `geo`,
+order; `match` on method, header, host and path; `set`, `if`, `rewrite`, `return`, `count`, `map`, `geo`,
 `split`; nginx variables.
 
 **Proxying.** HTTP/1.1, h2c, TLS, unix sockets, WebSocket, gRPC. Server groups with NGINX Plus load

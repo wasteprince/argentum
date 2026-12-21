@@ -1183,7 +1183,7 @@ impl P {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Скрипт: set, if, rewrite, return, break — по порядку.
+    // Скрипт: set, count, if, rewrite, return, break — по порядку.
 
     fn script_op(&mut self, d: &Dir) -> Result<Option<Op>, Error> {
         Ok(Some(match d.key().as_str() {
@@ -1195,6 +1195,11 @@ impl P {
                 Op::Set(n.to_string(), v.to_string())
             }
             "break" => Op::Break,
+            "count" => {
+                let [v] = d.args.as_slice() else { return fail(d, "одно значение, по которому считать: $переменная") };
+                self.vars(d, v);
+                Op::Count(v.clone())
+            }
             "return" => Op::Return(self.respond_of(d, false)?),
             "rewrite" => {
                 let (Some(re), Some(to)) = (d.arg(0), d.arg(1)) else { return fail(d, "регулярка и замена") };
@@ -1257,7 +1262,7 @@ impl P {
                 for x in d.items() {
                     match self.script_op(x)? {
                         Some(op) => body.push(op),
-                        None => return fail(x, "внутри if: set, rewrite, return, break и if"),
+                        None => return fail(x, "внутри if: set, count, rewrite, return, break и if"),
                     }
                 }
                 Op::If(cond, body)
@@ -1802,7 +1807,7 @@ impl P {
                         ports => ports.iter().map(|p| num_of(x, p)).collect::<Result<_, _>>()?,
                     });
                 }
-                "set" | "if" | "rewrite" | "return" | "break" => {
+                "set" | "count" | "if" | "rewrite" | "return" | "break" => {
                     if let Some(op) = self.script_op(x)? {
                         b.script.push(op);
                     }
@@ -2037,7 +2042,7 @@ impl P {
             routes.handles.push(Handle { matcher: l.matcher, routes: r });
         }
         // Обработчик самого сайта — для всего, что не попало в маршруты.
-        let own = b.pass.is_some() || b.gateway.is_some() || b.respond.is_some() || b.files || b.scope.root.is_some() || !b.script.is_empty();
+        let own = b.pass.is_some() || b.gateway.is_some() || b.respond.is_some() || b.files || b.scope.root.is_some() || b.script.iter().any(|o| !matches!(o, Op::Count(_)));
         if own {
             let mut fb = self.make_proxy(d, &b, Some("/"), None)?;
             fb.script = Vec::new();
@@ -3099,6 +3104,17 @@ stream 9443 accept-proxy {
         assert!(parse_str("site x { tls a b\n route / { cache z }\n}\n").unwrap_err().msg.contains("cache-zone"));
         assert!(parse_str("site x {").is_err());
         assert!(parse_str("}").is_err());
+    }
+
+    #[test]
+    fn a_count_is_one_value() {
+        let c = parse_str("tls a b\nmap $host $hit { default \"\" }\nsite x {\n count $hit\n if $hit { count other }\n route / { count \"r $uri\"; respond 200 }\n}\n").unwrap();
+        assert!(matches!(&c.sites[0].script[..], [Op::Count(v), Op::If(_, b)] if v == "$hit" && matches!(&b[..], [Op::Count(o)] if o == "other")), "{:?}", c.sites[0].script);
+        // It answers nothing by itself: what no route takes is answered as without it.
+        assert!(parse_str("tls a b\nsite x {\n count $host\n route /a { respond 200 }\n}\n").unwrap().sites[0].routes.proxies.is_empty());
+        for bad in ["count", "count a b", "count $nope"] {
+            assert_eq!(parse_str(&format!("tls a b\nsite x {{\n {bad}\n respond 200\n}}\n")).unwrap_err().line, 3, "{bad}");
+        }
     }
 
     #[test]

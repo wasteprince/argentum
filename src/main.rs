@@ -20,6 +20,7 @@ mod cgi;
 mod balance;
 mod body;
 mod config;
+mod counts;
 mod encode;
 mod files;
 mod h3;
