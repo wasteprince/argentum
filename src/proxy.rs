@@ -73,6 +73,7 @@ impl Compiled {
         crate::files::set_types(&cfg.types);
         crate::cache::set_zones(&cfg.caches);
         crate::balance::retain(&names);
+        cfg.counts.iter().for_each(crate::counts::Limits::hold);
         let mut hosts = HashMap::new();
         for (i, s) in cfg.sites.iter().enumerate() {
             for h in &s.hosts {

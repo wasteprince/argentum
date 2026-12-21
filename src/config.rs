@@ -489,6 +489,8 @@ pub struct Config {
     pub types: std::collections::HashMap<String, String>,
     /// nginx's proxy_cache_path zones.
     pub caches: Vec<crate::cache::ZoneConf>,
+    /// The tables of `count`.
+    pub counts: Vec<crate::counts::Limits>,
 }
 
 /// Several configs served at once (`format caddy nginx haproxy`): their sites, sockets and
@@ -578,6 +580,7 @@ pub fn merge(list: Vec<(String, Config)>) -> Result<Config, String> {
                 out.caches.push(z.clone());
             }
         }
+        out.counts.extend(c.counts.iter().cloned());
         // Plain HTTP: 0 is none, unset is the default (80) for a config with sites on a port.
         if out.http_port.filter(|p| *p != 0).is_none() && c.http_port.filter(|p| *p != 0).is_some() {
             out.http_local = c.http_local;

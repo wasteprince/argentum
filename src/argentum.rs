@@ -706,6 +706,7 @@ struct P {
     groups: HashMap<String, Group>,
     caches: Vec<crate::cache::ZoneConf>,
     caches_used: Vec<(String, usize, String)>,
+    counts: Vec<crate::counts::Limits>,
 }
 
 /// Директивы маршрута, которые не наследуются (обработчики).
@@ -1196,9 +1197,31 @@ impl P {
             }
             "break" => Op::Break,
             "count" => {
-                let [v] = d.args.as_slice() else { return fail(d, "одно значение, по которому считать: $переменная") };
+                let Some(v) = d.arg(0) else { return fail(d, "значение, по которому считать: $переменная") };
                 self.vars(d, v);
-                Op::Count(v.clone())
+                let mut l = crate::counts::Limits { table: crate::counts::table(v), max: crate::counts::DEFAULT_MAX, idle: None };
+                let mut o = Opts::new(d, &d.args[1..]);
+                while let Some(k) = o.next() {
+                    let x = o.val(&k)?;
+                    match k.as_str() {
+                        "max" => l.max = num_of(d, &x)?,
+                        "idle" => l.idle = Some(time_of(d, &x)?),
+                        other => return fail(d, format!("{other}: max или idle")),
+                    }
+                }
+                if !(1..=crate::counts::MAX_MAX).contains(&l.max) {
+                    return fail(d, format!("max: от 1 до {}", crate::counts::MAX_MAX));
+                }
+                if l.idle.is_some_and(|t| t.as_millis() == 0) {
+                    return fail(d, "idle: от 1ms");
+                }
+                let table = l.table.clone();
+                match self.counts.iter().find(|x| Arc::ptr_eq(&x.table, &table)) {
+                    Some(x) if (x.max, x.idle) != (l.max, l.idle) => return fail(d, format!("{v}: уже считается с другими max или idle")),
+                    Some(_) => {}
+                    None => self.counts.push(l),
+                }
+                Op::Count(v.to_string(), table)
             }
             "return" => Op::Return(self.respond_of(d, false)?),
             "rewrite" => {
@@ -2042,7 +2065,7 @@ impl P {
             routes.handles.push(Handle { matcher: l.matcher, routes: r });
         }
         // Обработчик самого сайта — для всего, что не попало в маршруты.
-        let own = b.pass.is_some() || b.gateway.is_some() || b.respond.is_some() || b.files || b.scope.root.is_some() || b.script.iter().any(|o| !matches!(o, Op::Count(_)));
+        let own = b.pass.is_some() || b.gateway.is_some() || b.respond.is_some() || b.files || b.scope.root.is_some() || b.script.iter().any(|o| !matches!(o, Op::Count(..)));
         if own {
             let mut fb = self.make_proxy(d, &b, Some("/"), None)?;
             fb.script = Vec::new();
@@ -2715,6 +2738,7 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
         }
     }
     cfg.caches = p.caches;
+    cfg.counts = p.counts;
 
     // TLS-порты: 443 (иначе первый) — главный, остальные отдают те же сайты.
     let mut tls: Vec<u16> = ports.tls.iter().map(|x| x.0).collect();
@@ -3107,14 +3131,17 @@ stream 9443 accept-proxy {
     }
 
     #[test]
-    fn a_count_is_one_value() {
+    fn counts_and_their_limits() {
         let c = parse_str("tls a b\nmap $host $hit { default \"\" }\nsite x {\n count $hit\n if $hit { count other }\n route / { count \"r $uri\"; respond 200 }\n}\n").unwrap();
-        assert!(matches!(&c.sites[0].script[..], [Op::Count(v), Op::If(_, b)] if v == "$hit" && matches!(&b[..], [Op::Count(o)] if o == "other")), "{:?}", c.sites[0].script);
+        assert!(matches!(&c.sites[0].script[..], [Op::Count(v, _), Op::If(_, b)] if v == "$hit" && matches!(&b[..], [Op::Count(o, _)] if o == "other")), "{:?}", c.sites[0].script);
         // It answers nothing by itself: what no route takes is answered as without it.
         assert!(parse_str("tls a b\nsite x {\n count $host\n route /a { respond 200 }\n}\n").unwrap().sites[0].routes.proxies.is_empty());
-        for bad in ["count", "count a b", "count $nope"] {
+        let c = parse_str("tls a b\nsite x {\n count $host max 65536 idle 1h\n count $uri\n route / { count $host idle=60m max=65536; respond 200 }\n}\n").unwrap();
+        assert_eq!(c.counts.iter().map(|l| (l.max, l.idle.map(|t| t.as_secs()))).collect::<Vec<_>>(), [(65536, Some(3600)), (1024, None)], "one table a value");
+        for bad in ["count", "count a b", "count $nope", "count $host max", "count $host max 0", "count $host max 2000000", "count $host idle soon", "count $host idle 0"] {
             assert_eq!(parse_str(&format!("tls a b\nsite x {{\n {bad}\n respond 200\n}}\n")).unwrap_err().line, 3, "{bad}");
         }
+        assert_eq!(parse_str("tls a b\nsite x {\n count $host max 5\n route / { count $host; respond 200 }\n}\n").unwrap_err().line, 4, "one table, two sizes");
     }
 
     #[test]

@@ -522,7 +522,12 @@ pub fn stub_status() -> String {
 pub fn start_status(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
     listen(rt, "status_listen", at, Some(0o666), |req| async move {
         let (text, kind) = match req.uri().path() {
-            "/waf" => (crate::counts::COUNTS.json(), "application/json"),
+            // One at a time, on a thread that serves no one: there may be many thousands of values.
+            "/waf" => {
+                static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _one = ONE.lock().await;
+                (tokio::task::spawn_blocking(crate::counts::json).await.unwrap_or_default(), "application/json")
+            }
             _ => (stub_status(), "text/plain"),
         };
         let mut r = Response::new(Full::new(Bytes::from(text)));

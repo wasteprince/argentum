@@ -2583,8 +2583,9 @@ async fn stub_status_on_a_socket() {
 }
 
 /// `count`: a request counts once under a variable's value, the ones a `return 444` drops too, on
-/// every protocol; an empty value counts nothing, a reload keeps the counts, and `/waf` of
-/// status_listen has them as JSON, every other path stub_status's text.
+/// every protocol, and by each `count` it comes to; an empty value counts nothing; a full table
+/// (`max`) lets the one idle longest go, `idle` those not counted for so long; a reload keeps the
+/// counts, and `/waf` of status_listen has them as JSON, every other path stub_status's text.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_counted_by_a_value() {
     let site = fake_site().await;
@@ -2602,6 +2603,9 @@ map "$st_0$st_1" $hit {{ '~^(?<first>[^;]+);' $first; default "" }}
 map $hit $drop {{ '~^drop ' 1; default 0 }}
 site a.test {{
     count $hit
+    count $http_x_net max 2
+    count $http_x_brief idle 3s
+    count $http_x_many max 65536 idle 1h
     if $drop {{ return 444 }}
     route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}
     route /old/ {{
@@ -2609,7 +2613,8 @@ site a.test {{
         rewrite ^/old/(.*)$ /new/$1 last
     }}
     route /new/ {{
-        count "route again"
+        count "route $http_x_n"
+        count $hit
         respond 200 "new"
     }}
     {more}
@@ -2644,14 +2649,64 @@ site a.test {{
     assert!(echoes(&mut tunnel, b"ping").await);
     assert_eq!(counts().await, want, "no rule matched it");
 
-    // Once a request, by the first count that has a value, through rewrites too.
+    // Once a request each, through rewrites too.
     let mut h1 = h1_client(tls, "a.test", b"").await;
     let r = h1.send_request(Request::get("/old/x").header("host", "a.test").header("x-n", "1").body(empty()).unwrap()).await.unwrap();
     assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), "new");
     let r = h1.send_request(Request::get("/old/x").header("host", "a.test").header("x-n", "1").header("x-who", "friend").body(empty()).unwrap()).await.unwrap();
     assert_eq!(r.status(), 200);
-    let want = serde_json::json!({"waf": {"drop foes": 3, "pass friends": 3, "route 1": 1}});
+    let want = serde_json::json!({"waf": {"drop foes": 3, "pass friends": 3, "route 1": 2}});
     assert_eq!(counts().await, want);
+
+    // A second count of the same request, dropped or not; its table full, the value idle longest
+    // makes room, and the other tables stay as they are.
+    for (who, net) in [("foe", "net 1"), ("", "net 2"), ("friend", "net 1"), ("", "net 3")] {
+        let mut h1 = h1_client(tls, "a.test", b"").await;
+        let r = h1.send_request(Request::get("/").header("host", "a.test").header("x-who", who).header("x-net", net).body(empty()).unwrap()).await;
+        assert_eq!(r.is_err(), who == "foe");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let want = serde_json::json!({"waf": {"drop foes": 4, "pass friends": 4, "route 1": 2, "net 1": 2, "net 3": 1}});
+    assert_eq!(counts().await, want);
+
+    // One not counted for its idle time leaves, and begins from zero.
+    let mut h1 = h1_client(tls, "a.test", b"").await;
+    let brief = || Request::get("/").header("host", "a.test").header("x-brief", "brief").body(empty()).unwrap();
+    for n in 1..3 {
+        h1.ready().await.unwrap();
+        h1.send_request(brief()).await.unwrap().into_body().collect().await.unwrap();
+        assert_eq!(counts().await["waf"]["brief"], n);
+    }
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(counts().await, want);
+    h1.ready().await.unwrap();
+    h1.send_request(brief()).await.unwrap().into_body().collect().await.unwrap();
+    assert_eq!(counts().await["waf"]["brief"], 1);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+
+    // Thousands of values: all there, while requests go on.
+    let ask_all = async {
+        for i in 0..6000 {
+            let req = Request::get("/").header("host", "a.test").header("x-many", format!("pass many 10.{}.{}.0/24", i % 3000 / 250, i % 250)).body(empty()).unwrap();
+            h1.ready().await.unwrap();
+            h1.send_request(req).await.unwrap().into_body().collect().await.unwrap();
+        }
+    };
+    let read_on = async {
+        loop {
+            counts().await;
+        }
+    };
+    tokio::select! {
+        _ = ask_all => {}
+        _ = read_on => {}
+    }
+    let mut got = counts().await;
+    let all = got["waf"].as_object_mut().unwrap();
+    let before = all.len();
+    all.retain(|k, n| !k.starts_with("pass many ") || *n != 2);
+    assert_eq!(before - all.len(), 3000);
+    assert_eq!(got, want);
 
     // Every other path: stub_status, as before.
     for path in ["/", "/waf/", "/stub_status"] {
@@ -2669,9 +2724,11 @@ site a.test {{
         }
     }
     assert_eq!(tls_text(tls, "a.test", b"", "/after").await, "after");
-    assert_eq!(counts().await, want, "kept over a reload");
+    let kept = counts().await;
+    assert_eq!(kept["waf"].as_object().unwrap().len(), 3000 + want["waf"].as_object().unwrap().len(), "every table is kept over a reload");
+    assert!(want["waf"].as_object().unwrap().iter().all(|(k, n)| kept["waf"][k] == *n), "with its counts");
     assert_eq!(h2_client(tls, "a.test").await.send_request(ask("friend")).await.unwrap().status(), 200);
-    assert_eq!(counts().await["waf"]["pass friends"], 4);
+    assert_eq!(counts().await["waf"]["pass friends"], 5);
     drop(p);
 }
 

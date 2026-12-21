@@ -26,8 +26,8 @@ pub enum Op {
     Return(Respond),
     /// `break`: the rest of the script is skipped, the location stays.
     Break,
-    /// `count value`: the request is counted under the value (counts.rs).
-    Count(String),
+    /// `count value`: the request is counted under the value, in this table (counts.rs).
+    Count(String, Arc<crate::counts::Table>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -415,13 +415,13 @@ pub struct Env<'a> {
     pub uri: String,
     pub args: Option<String>,
     depth: usize,
-    /// A `count` took the request: the others leave it, and so does the same one run again.
-    counted: bool,
+    /// The tables (their addresses) that have the request: a `count` run again leaves it.
+    counted: Vec<usize>,
 }
 
 impl<'a> Env<'a> {
     pub fn new(defs: &'a Defs, builtin: &'a dyn Builtin, uri: String, args: Option<String>) -> Env<'a> {
-        Env { user: HashMap::new(), defs, builtin, uri, args, depth: 0, counted: false }
+        Env { user: HashMap::new(), defs, builtin, uri, args, depth: 0, counted: Vec::new() }
     }
 
     /// A variable's value.
@@ -601,11 +601,14 @@ impl<'a> Env<'a> {
                     }
                 }
                 Op::Break => return Outcome::Stop,
-                Op::Count(v) => {
-                    if !self.counted {
+                Op::Count(v, table) => {
+                    let id = Arc::as_ptr(table) as usize;
+                    if !self.counted.contains(&id) {
                         let v = self.render(v);
-                        self.counted = !v.is_empty();
-                        crate::counts::COUNTS.add(&v);
+                        if !v.is_empty() {
+                            self.counted.push(id);
+                            table.add(&v);
+                        }
                     }
                 }
                 Op::Return(r) => return Outcome::Answer(Respond { code: r.code, text: self.render(&r.text) }),
