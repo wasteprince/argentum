@@ -980,11 +980,122 @@ async fn reloads_and_unix_sockets() {
     theirs.set_nonblocking(true).unwrap();
     assert!(theirs.accept().is_ok(), "asked whether anyone is there");
     drop(theirs);
+    // Moved to where it cannot be made: it goes on where it was, till a reload that can.
+    let of = |n: &str| dir.join(n);
+    std::fs::write(of("file"), "mine").unwrap();
+    let kept = inode(&b);
+    for (bad, more) in [("file", ""), ("file/x.sock", ""), ("file", "stream unix:DIR/s.sock to 127.0.0.1:1")] {
+        reload(&format!("listen unix:DIR/{bad} proxy-protocol\n{more}"));
+        assert_eq!((inode(&b), std::fs::read(of("file")).unwrap()), (kept, b"mine".to_vec()), "{bad}");
+        assert_eq!(unix_text(&b, &from_client(1, 8), "/", &[]).await.unwrap().1, "203.0.113.8", "{bad}");
+    }
+    reload("listen unix:DIR/c.sock proxy-protocol");
+    assert!(!b.exists());
+    assert_eq!(unix_text(&of("c.sock"), &from_client(1, 9), "/", &[]).await.unwrap().1, "203.0.113.9");
+    // The same file through a link to its directory: another name of its own socket.
+    std::os::unix::fs::symlink(&dir, of("link")).unwrap();
+    reload("listen unix:DIR/link/c.sock proxy-protocol");
+    assert_eq!(unix_text(&of("c.sock"), &from_client(1, 9), "/", &[]).await.unwrap().1, "203.0.113.9");
+    // One changes its kind while another cannot be made.
+    reload(&format!("stream unix:DIR/c.sock to 127.0.0.1:{tls}\nlisten unix:DIR/file"));
+    assert_eq!(unix_text(&of("c.sock"), b"", "/", &[]).await.unwrap().1, "127.0.0.1");
+    reload("listen unix:DIR/b.sock proxy-protocol");
+    assert!(b.exists() && !of("c.sock").exists());
     // None at all.
     reload("");
     assert!(!b.exists());
     assert_eq!(tls_text(tls, "a.test", b"", "/").await, "127.0.0.1");
     assert!(echoes(&mut tunnel, b"to the end").await);
+}
+
+/// A socket moved to a directory the process may not write to goes on where it was. The process
+/// is not root's here, whom no directory stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_not_moved_to_a_directory_it_may_not_write_to() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = std::env::temp_dir().join(format!("argentum-ro-{}", free_port()));
+    std::fs::create_dir_all(dir.join("closed")).unwrap();
+    let (cert, key) = certs(&dir);
+    let conf = |sock: &str| std::fs::write(dir.join("argentum.conf"), format!("listen unix:{}/{sock} proxy-protocol\ntls {cert} {key}\nsite a.test {{ respond 200 $remote_addr }}\n", dir.display())).unwrap();
+    conf("a.sock");
+    std::fs::write(dir.join("settings.conf"), "").unwrap();
+    let mode = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(&dir, 0o777);
+    mode(&dir.join("closed"), 0o555);
+    let f = |n: &str| dir.join(n).display().to_string();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_argentum"));
+    c.args(["run", "--config", &f("argentum.conf"), "--settings", &f("settings.conf"), "--sockets", &f("socks"), "--workers", "2"]).stderr(Stdio::inherit());
+    if std::fs::read_to_string("/proc/self/status").unwrap().contains("\nUid:\t0\t") {
+        c.uid(65534).gid(65534);
+    }
+    let p = Proxy { child: c.spawn().unwrap(), https: 0, http: 0, dir: dir.clone() };
+    let a = dir.join("a.sock");
+    assert!(listens(&a));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kept = inode(&a);
+    conf("closed/a.sock");
+    signal(p.child.id(), "-HUP");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!dir.join("closed/a.sock").exists() && inode(&a) == kept);
+    assert_eq!(unix_text(&a, &from_client(1, 1), "/", &[]).await.unwrap().1, "203.0.113.1");
+    // Opened, and asked again: moved.
+    mode(&dir.join("closed"), 0o777);
+    signal(p.child.id(), "-HUP");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!a.exists());
+    assert_eq!(unix_text(&dir.join("closed/a.sock"), &from_client(1, 2), "/", &[]).await.unwrap().1, "203.0.113.2");
+}
+
+/// A second process on a busy Unix socket ends before it opens a port: the first one's clients on
+/// the ports the two would share lose nothing. One whose port is taken leaves no socket behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_touches_nothing() {
+    let (tls, busy) = (free_port(), free_port());
+    let conf = |more: &str, sock: &str| format!("http off\nlisten {tls}\n{more}\nlisten unix:DIR/{sock} proxy-protocol\ntls CERT KEY\nsite a.test {{ respond 200 hi }}\n");
+    let p = run_conf(&conf("", "site.sock"), "", Some(tls));
+    assert!(listens(&p.dir.join("site.sock")));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clients: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let (mut n, mut lost) = (0, 0);
+                while !stop.load(Ordering::SeqCst) {
+                    let mut hi = false;
+                    if let Ok(mut s) = tls_once(tls, "a.test", "http/1.1", b"").await {
+                        let mut out = Vec::new();
+                        let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await;
+                        let _ = s.read_to_end(&mut out).await;
+                        hi = out.ends_with(b"hi");
+                    }
+                    n += 1;
+                    lost += usize::from(!hi);
+                }
+                (n, lost)
+            })
+        })
+        .collect();
+    let dir = p.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..25 {
+            assert_eq!(run_again(&dir).wait().unwrap().code(), Some(1));
+        }
+    })
+    .await
+    .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let (mut n, mut lost) = (0, 0);
+    for c in clients {
+        let (a, b) = c.await.unwrap();
+        (n, lost) = (n + a, lost + b);
+    }
+    assert!(n > 100 && lost == 0, "{lost} of {n} lost");
+    drop(p);
+    // A port somebody has alone.
+    let _taken = StdListener::bind(("::", busy)).unwrap();
+    let mut p = run_conf(&conf(&format!("listen {busy}"), "other.sock"), "", None);
+    assert_eq!(p.child.wait().unwrap().code(), Some(1));
+    assert!(!p.dir.join("other.sock").exists());
 }
 
 /// The timeouts, the counters and the stop hold for a Unix socket's connections as for a port's.

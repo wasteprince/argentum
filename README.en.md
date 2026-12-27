@@ -175,6 +175,12 @@ checks, sticky cookies, queues, retries, rate and connection limits, an API and 
 PROXY protocol v1/v2 in both directions. Sites listen on TCP ports and Unix sockets
 (`listen unix:/run/argentum/site.sock proxy-protocol`, for REALITY's fallback).
 
+> `proxy-protocol` on a `listen` makes the header a must. A Unix socket without the mark or with
+> `optional`, like a port with `optional`, takes a header if there is one, and that may be one the
+> client sent itself. Behind something that passes raw bytes on without a header of its own (REALITY
+> with `xver: 0`) a client can name any address. Use `proxy-protocol`, with a front that sends the
+> header (`xver: 1` or `2`).
+
 **Files and applications.** `root`, `alias`, `try`, `browse`, `error-page`; FastCGI/PHP, SCGI,
 uwsgi; disk cache, basic auth, `auth-request`, `mirror`, `replace`, zstd and gzip compression.
 

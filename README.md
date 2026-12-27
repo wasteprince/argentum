@@ -171,6 +171,12 @@ random-two), health checks, sticky cookies, очереди, повторы, ли
 метрики Prometheus. PROXY protocol v1/v2 в обе стороны. Сайты слушают TCP-порты и unix-сокеты
 (`listen unix:/run/argentum/site.sock proxy-protocol` — для fallback REALITY).
 
+> `proxy-protocol` у `listen` делает заголовок обязательным. Unix-сокет без этой пометки или с
+> `optional`, как и порт с `optional`, берёт заголовок, если он есть, — в том числе присланный самим
+> клиентом. За тем, кто передаёт байты как есть и своего заголовка не ставит (REALITY с `xver: 0`),
+> клиент может назвать любой адрес. Ставьте `proxy-protocol`, а впереди — того, кто шлёт заголовок
+> (`xver: 1` или `2`).
+
 **Файлы и приложения.** `root`, `alias`, `try`, `browse`, `error-page`; FastCGI/PHP, SCGI, uwsgi;
 дисковый кэш, basic auth, `auth-request`, `mirror`, `replace`, сжатие zstd и gzip.
 

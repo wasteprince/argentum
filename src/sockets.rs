@@ -382,7 +382,8 @@ fn bind(s: &Socket) -> std::io::Result<(Listener, Option<crate::unix::File>)> {
         }
         Addr::Unix(p) => {
             let (l, file) = crate::unix::bind(p, s.mode)?;
-            Ok((Listener::Unix(UnixListener::from_std(l)?), Some(file)))
+            let l = UnixListener::from_std(l).inspect_err(|_| file.remove())?;
+            Ok((Listener::Unix(l), Some(file)))
         }
     }
 }

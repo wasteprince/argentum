@@ -46,7 +46,12 @@ impl File {
 
     /// Whether the path still leads to this socket.
     fn ours(&self) -> bool {
-        self.is_abstract() || (self.id.is_some() && id(&self.path) == self.id)
+        self.is_abstract() || self.is_at(&self.path)
+    }
+
+    /// Whether this socket's file is what a path leads to, through a link to its directory too.
+    fn is_at(&self, path: &str) -> bool {
+        self.id.is_some() && id(path) == self.id
     }
 
     /// Takes the file away, unless it is another process's by now. Before its socket closes:
@@ -146,6 +151,16 @@ pub fn bind(path: &str, mode: Option<u32>) -> io::Result<(UnixListener, File)> {
     Ok((s.into(), file))
 }
 
+/// The listener watched by the runtime this is called in; one that cannot be is closed, its file
+/// taken away.
+fn watch<T: AsRawFd>(l: T, file: &File) -> io::Result<AsyncFd<T>> {
+    // SAFETY: the descriptor is the listener's own, open and the same till it is dropped.
+    unsafe { AsyncFd::register_with_interest(l, Interest::READABLE) }.map_err(|e| {
+        file.remove();
+        e.into()
+    })
+}
+
 /// A connection on its way to a worker.
 pub struct Given {
     pub stream: UnixStream,
@@ -183,24 +198,45 @@ impl Listeners {
         (Listeners { workers: tx.into(), live: HashMap::new() }, rx)
     }
 
-    /// Closes the sockets the config has no more; their connections run to their end.
-    pub fn close_gone(&mut self, want: &[UnixListen]) {
-        let gone: Vec<String> = self.live.keys().filter(|p| !want.iter().any(|w| w.path == **p)).cloned().collect();
-        for p in gone {
-            if let Some(l) = self.live.remove(&p) {
-                l.close();
-                crate::log::info(&format!("unix:{p}: closed"));
-            }
+    fn close(&mut self, path: &str) {
+        if let Some(l) = self.live.remove(path) {
+            l.close();
+            crate::log::info(&format!("unix:{path}: closed"));
         }
     }
 
-    /// Makes the sockets the config's. One that stays goes on listening, with its new mode and
-    /// PROXY protocol, and is made anew only if its file is gone. Errors are a socket's own: the
-    /// others listen.
+    pub fn close_all(&mut self) {
+        for p in self.live.keys().cloned().collect::<Vec<_>>() {
+            self.close(&p);
+        }
+    }
+
+    /// Closes the socket a path leads to, for another kind of socket (a `stream`) to take it; one
+    /// whose file cannot be taken away stays.
+    pub fn give_way(&mut self, path: &str) {
+        let Some((p, l)) = self.live.iter().find(|(p, l)| *p == path || l.file.is_at(path)) else { return };
+        l.file.remove();
+        if l.file.is_abstract() || !l.file.ours() {
+            let p = p.clone();
+            self.close(&p);
+        }
+    }
+
+    /// Makes the sockets the config's: first the new ones, then those the config has no more
+    /// close, their connections running to their end. If a new one cannot be made, those stay:
+    /// one that moved to a path it cannot have goes on listening where it was. One that is in both
+    /// configs goes on listening, with its new mode and PROXY protocol, and is made anew only if
+    /// its file is gone. Errors are a socket's own: the others listen.
     pub fn apply(&mut self, want: &[UnixListen], rt: &tokio::runtime::Handle) -> Vec<String> {
-        self.close_gone(want);
+        let _in = rt.enter();
+        let wanted = |p: &str| want.iter().any(|w| w.path == p);
         let mut errors = Vec::new();
+        let mut all = true;
         for w in want {
+            // The same file under another name: the two cannot be there at once.
+            if let Some(p) = self.live.iter().find(|(p, l)| !wanted(p) && l.file.is_at(&w.path)).map(|(p, _)| p.clone()) {
+                self.close(&p);
+            }
             if let Some(l) = self.live.get(&w.path).filter(|l| l.file.ours()) {
                 let mode = w.mode.filter(|m| Some(*m) != l.listen.load().mode);
                 if let Some(Err(e)) = mode.map(|m| std::fs::set_permissions(&w.path, std::fs::Permissions::from_mode(m))) {
@@ -209,7 +245,7 @@ impl Listeners {
                 l.listen.store(Arc::new(w.clone()));
                 continue;
             }
-            match bind(&w.path, w.mode) {
+            match bind(&w.path, w.mode).and_then(|(l, file)| Ok((watch(l, &file)?, file))) {
                 Ok((l, file)) => {
                     let listen = Arc::new(ArcSwap::from_pointee(w.clone()));
                     let (close, closed) = oneshot::channel();
@@ -219,7 +255,17 @@ impl Listeners {
                         old.close();
                     }
                 }
-                Err(e) => errors.push(format!("unix:{}: {e}", w.path)),
+                Err(e) => {
+                    all = false;
+                    errors.push(format!("unix:{}: {e}", w.path));
+                }
+            }
+        }
+        for p in self.live.keys().filter(|p| !wanted(p)).cloned().collect::<Vec<_>>() {
+            if all {
+                self.close(&p);
+            } else {
+                errors.push(format!("unix:{p}: not in the config any more, but goes on listening till a reload that makes all the config has"));
             }
         }
         errors
@@ -227,12 +273,7 @@ impl Listeners {
 }
 
 /// Accepts till the socket is to close, then takes those already in its queue.
-async fn accept(l: UnixListener, listen: Arc<ArcSwap<UnixListen>>, workers: Arc<[mpsc::Sender<Given>]>, mut close: oneshot::Receiver<()>) {
-    // SAFETY: the descriptor is the listener's own, open and the same till it is dropped.
-    let l = match unsafe { AsyncFd::register_with_interest(l, Interest::READABLE) } {
-        Ok(l) => l,
-        Err(e) => return crate::log::error("accept", &format!("unix:{}: {}", listen.load().path, io::Error::from(e))),
-    };
+async fn accept(l: AsyncFd<UnixListener>, listen: Arc<ArcSwap<UnixListen>>, workers: Arc<[mpsc::Sender<Given>]>, mut close: oneshot::Receiver<()>) {
     let mut next = 0;
     loop {
         let accepted = tokio::select! {
@@ -352,6 +393,21 @@ mod tests {
             assert_eq!(got.len(), 1);
             assert!(got[0].1.ours());
         }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A listener the runtime cannot watch is an error, and leaves no file behind.
+    #[tokio::test]
+    async fn a_listener_that_cannot_be_watched() {
+        let d = dir("watch");
+        let p = d.join("site.sock").display().to_string();
+        let (l, file) = bind(&p, None).unwrap();
+        // Watched already: the second time is refused.
+        let first = watch(std::os::fd::AsFd::as_fd(&l), &file).unwrap();
+        assert!(Path::new(&p).exists());
+        assert!(watch(std::os::fd::AsFd::as_fd(&l), &file).is_err());
+        assert!(!Path::new(&p).exists());
+        drop(first);
         std::fs::remove_dir_all(&d).ok();
     }
 

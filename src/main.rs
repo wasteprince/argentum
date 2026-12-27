@@ -328,6 +328,36 @@ fn no_huge_pages() {
     }
 }
 
+type Ports = Vec<std::net::TcpListener>;
+
+/// Each worker's sockets on the ports, TLS and plain; a TLS port 0 becomes the one the system gave.
+fn open_ports(workers: usize, https: &mut [(u16, bool)], http: &[(u16, bool)]) -> Result<Vec<(Ports, Ports)>, String> {
+    let open = |port: u16, local: bool| server::listener(port, local).map_err(|e| format!("port {port}: {e}"));
+    let mut all = Vec::new();
+    for _ in 0..workers {
+        let mut tls = Vec::new();
+        for (port, local) in https.iter_mut() {
+            let l = open(*port, *local)?;
+            if *port == 0 {
+                *port = l.local_addr().map(|x| x.port()).unwrap_or(0);
+            }
+            tls.push(l);
+        }
+        all.push((tls, http.iter().map(|(p, l)| open(*p, *l)).collect::<Result<_, _>>()?));
+    }
+    Ok(all)
+}
+
+/// The start fails: the Unix sockets made so far take their files with them.
+fn give_up(unix: &mut unix::Listeners, running: &mut sockets::Running, rt: &tokio::runtime::Handle, errors: &[String]) -> ! {
+    for e in errors {
+        log::info(&format!("Error: {e}"));
+    }
+    unix.close_all();
+    running.close_all(rt);
+    std::process::exit(1)
+}
+
 fn run(a: Args) {
     // A reload asked for while starting (the ports open before the signal loop runs) would end
     // the process by default: the config is being read fresh anyway, so it is ignored till then.
@@ -376,36 +406,36 @@ fn run(a: Args) {
         routes: Arc::new(ArcSwap::from_pointee(proxy::Compiled::new(cfg))),
     });
     let workers = if a.workers > 0 { a.workers } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) };
-    // Every worker's sockets first: a port taken fails the start, not a worker later.
-    let mut socks = Vec::new();
-    for _ in 0..workers {
-        let mut https = Vec::new();
-        if serve_https {
-            let l = server::listener(https_port, local || https_local_ports.contains(&https_port)).unwrap_or_else(|e| {
-                log::info(&format!("Error: port {}: {e}", https_port));
-                std::process::exit(1);
-            });
-            if https_port == 0 {
-                https_port = l.local_addr().map(|x| x.port()).unwrap_or(0);
-            }
-            https.push(l);
-            for p in &https_more {
-                https.push(server::listener(*p, local || https_local_ports.contains(p)).unwrap_or_else(|e| {
-                    log::info(&format!("Error: port {p}: {e}"));
-                    std::process::exit(1);
-                }));
-            }
-        }
-        let mut http = Vec::new();
-        for (port, local) in std::iter::once((http_port, http_local)).filter(|(p, _)| *p > 0).chain(http_more.iter().copied()) {
-            http.push(server::listener(port, local).unwrap_or_else(|e| {
-                log::info(&format!("Error: port {port}: {e}"));
-                std::process::exit(1);
-            }));
-        }
-        socks.push((https, http));
-    }
+    // The sockets of unix-sockets and HTTP/3: a runtime of their own, on every core.
+    let socket_workers = match tuning::get().socket_workers {
+        0 => workers,
+        n => n,
+    };
+    let socket_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(socket_workers).thread_name("sockets").enable_all().build().expect("runtime");
+    let sockets_handle = socket_rt.handle().clone();
+    let mut running = sockets::Running::default();
+    // The sites' Unix sockets before any port: two processes share a port (SO_REUSEPORT), so one
+    // that opened its ports and then found a socket taken would have got some of the other's
+    // connections, and dropped them. Those who come before the workers run wait for them.
     let (mut unix, lines) = unix::Listeners::new(workers);
+    let errors = unix.apply(&first_unix, &sockets_handle);
+    if !errors.is_empty() {
+        give_up(&mut unix, &mut running, &sockets_handle, &errors);
+    }
+    // Then every worker's sockets on the ports: a port taken fails the start, not a worker later.
+    let mut https: Vec<(u16, bool)> = Vec::new();
+    if serve_https {
+        https.push((https_port, local || https_local_ports.contains(&https_port)));
+        https.extend(https_more.iter().map(|p| (*p, local || https_local_ports.contains(p))));
+    }
+    let http: Vec<(u16, bool)> = std::iter::once((http_port, http_local)).filter(|(p, _)| *p > 0).chain(http_more).collect();
+    let socks = match open_ports(workers, &mut https, &http) {
+        Ok(s) => s,
+        Err(e) => give_up(&mut unix, &mut running, &sockets_handle, &[e]),
+    };
+    if let Some((p, _)) = https.first() {
+        https_port = *p;
+    }
     for (i, ((https, http), line)) in socks.into_iter().zip(lines).enumerate() {
         let shared = shared.clone();
         std::thread::Builder::new()
@@ -416,38 +446,18 @@ fn run(a: Args) {
             })
             .expect("thread");
     }
-    // The sockets of unix-sockets: a runtime of their own, on every core.
-    let socket_workers = match tuning::get().socket_workers {
-        0 => workers,
-        n => n,
-    };
-    let socket_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(socket_workers).thread_name("sockets").enable_all().build().expect("runtime");
-    let mut running = sockets::Running::default();
+    // The sockets of unix-sockets.
     sockets::OWN_PORT.store(if serve_https { https_port } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-    for e in running.apply(first_sockets, socket_rt.handle()) {
+    for e in running.apply(first_sockets, &sockets_handle) {
         log::info(&format!("Error: {e}"));
     }
-    let sockets_handle = socket_rt.handle().clone();
     // HTTP/3 on the config's UDP ports: on the sockets' runtime, every core.
     for (port, local) in &quic_ports {
         let _in = socket_rt.enter();
         match h3::start(*port, *local, resolver.clone(), shared.routes.clone()) {
             Ok(()) => log::info(&format!("HTTP/3 on UDP {port}")),
-            Err(e) => {
-                log::info(&format!("Error: {e}"));
-                std::process::exit(1);
-            }
+            Err(e) => give_up(&mut unix, &mut running, &sockets_handle, &[e]),
         }
-    }
-    // The sites' Unix sockets, the last of what may fail the start: no file is left behind by one.
-    let errors = unix.apply(&first_unix, &sockets_handle);
-    if !errors.is_empty() {
-        for e in errors {
-            log::info(&format!("Error: {e}"));
-        }
-        unix.close_gone(&[]);
-        running.close_all(&sockets_handle);
-        std::process::exit(1);
     }
     // Certificates Argentum issues itself (tls letsencrypt, tls cloudflare): issued and renewed.
     acme::start(&sockets_handle, shared.routes.clone());
@@ -502,9 +512,15 @@ fn run(a: Args) {
                         if let Err(e) = tls::set_mtls(&cfg, resolver.clone()) {
                             log::info(&format!("Error: client certificates: {e}: the old ones stay"));
                         }
-                        // A path may go from one kind of socket to the other: first what goes.
-                        unix.close_gone(&cfg.unix_listens);
-                        for e in running.apply(wanted_sockets(&a, &cfg), &sockets_handle) {
+                        let passed = wanted_sockets(&a, &cfg);
+                        // A path may go from a site to a `stream` (and back: what is passed on no
+                        // more closes before the sites' new sockets are made).
+                        for s in &passed {
+                            if let sockets::Addr::Unix(p) = &s.listen {
+                                unix.give_way(p);
+                            }
+                        }
+                        for e in running.apply(passed, &sockets_handle) {
                             log::info(&format!("Error: {e}"));
                         }
                         let n = cfg.sites.len();
@@ -533,7 +549,7 @@ fn run(a: Args) {
             }
         }
         running.close_all(&sockets_handle);
-        unix.close_gone(&[]);
+        unix.close_all();
         // stop_grace: no new connections (the listeners close, HTTP/3 takes none), the open ones
         // told to finish and given this long; a second signal ends it at once.
         let grace = tuning::get().stop_grace;
