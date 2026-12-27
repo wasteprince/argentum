@@ -172,7 +172,8 @@ order; `match` on method, header, host and path; `set`, `if`, `rewrite`, `return
 **Proxying.** HTTP/1.1, h2c, TLS, unix sockets, WebSocket, gRPC. Server groups with NGINX Plus load
 balancing (round-robin, least-conn, least-time, ip-hash, consistent hash, random-two), health
 checks, sticky cookies, queues, retries, rate and connection limits, an API and Prometheus metrics.
-PROXY protocol v1/v2 in both directions.
+PROXY protocol v1/v2 in both directions. Sites listen on TCP ports and Unix sockets
+(`listen unix:/run/argentum/site.sock proxy-protocol`, for REALITY's fallback).
 
 **Files and applications.** `root`, `alias`, `try`, `browse`, `error-page`; FastCGI/PHP, SCGI,
 uwsgi; disk cache, basic auth, `auth-request`, `mirror`, `replace`, zstd and gzip compression.

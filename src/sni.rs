@@ -5,8 +5,9 @@
 use std::io;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+use crate::sock::Peek;
 
 /// What the hello says.
 pub enum Hello {
@@ -52,11 +53,11 @@ impl Groups {
     }
 }
 
-pub async fn peek(s: &TcpStream, wait: Duration) -> io::Result<Hello> {
+pub async fn peek<S: Peek>(s: &S, wait: Duration) -> io::Result<Hello> {
     tokio::time::timeout(wait, peek_inner(s)).await.unwrap_or(Ok(Hello::Unknown))
 }
 
-async fn peek_inner(s: &TcpStream) -> io::Result<Hello> {
+async fn peek_inner<S: Peek>(s: &S) -> io::Result<Hello> {
     let mut buf = vec![0u8; 5 + 16384];
     let mut last = 0;
     loop {
@@ -171,7 +172,7 @@ impl<'a> Reader<'a> {
 }
 
 /// The alert Go sends when it has no certificate for the name: fatal, internal_error.
-pub async fn refuse(mut s: TcpStream) {
+pub async fn refuse<S: AsyncWrite + Unpin>(mut s: S) {
     let _ = s.write_all(&[21, 3, 3, 0, 2, 2, 80]).await;
     let _ = s.shutdown().await;
 }

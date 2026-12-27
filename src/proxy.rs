@@ -433,8 +433,9 @@ impl Vars<'_> {
             "uri" | "document_uri" => path.to_string(),
             "args" | "query_string" => query.unwrap_or("").to_string(),
             "is_args" => if query.is_some() { "?".into() } else { String::new() },
-            "server_port" => self.local.port().to_string(),
-            "server_addr" => canon(self.local.ip()).to_string(),
+            // A Unix socket has no port and no address: nginx's answers for one.
+            "server_port" => if self.local.port() == 0 { String::new() } else { self.local.port().to_string() },
+            "server_addr" => if self.local.port() == 0 { "unix:".into() } else { canon(self.local.ip()).to_string() },
             "proxy_host" => self.proxy_host.clone(),
             "proxy_port" => self.proxy_host.rsplit_once(':').map(|(_, p)| p.to_string()).unwrap_or_else(|| "80".into()),
             // nginx's: the client's own X-Forwarded-For, whoever sent it, and its address.

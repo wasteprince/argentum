@@ -34,9 +34,11 @@ mod proxyproto;
 mod script;
 mod server;
 mod sni;
+mod sock;
 mod sockets;
 mod tuning;
 mod tls;
+mod unix;
 mod upstream;
 
 use std::sync::Arc;
@@ -138,18 +140,43 @@ fn names(a: &Args) -> String {
 fn load(a: &Args) -> Result<(config::Config, tls::Certs), String> {
     let mut cfg = read_all(a)?;
     let socks = sockets::load(&a.sockets)?;
+    unix_checked(&cfg, &socks)?;
     // Sockets into the proxy carry the PROXY header of who is in front (Xray's xver): taken
     // from 127.0.0.1, where they come from, if the config takes it from nowhere yet.
-    if (!cfg.unix_listens.is_empty() || socks.iter().any(|s| s.to.contains(&sockets::Addr::Own))) && cfg.front.proxy_protocol.is_none() {
+    if socks.iter().any(|s| s.to.contains(&sockets::Addr::Own)) && cfg.front.proxy_protocol.is_none() {
         cfg.front.proxy_protocol = Some(vec![config::Net::parse("127.0.0.1/32").expect("net"), config::Net::parse("::1/128").expect("net")]);
     }
     let certs = tls::Certs::load(&cfg)?;
     Ok((cfg, certs))
 }
 
-/// The sockets to run: unix-sockets with the config's own Unix listens kept in it.
+/// The sites' Unix sockets: there are sites to serve on them, and nothing else takes their paths.
+fn unix_checked(cfg: &config::Config, socks: &[sockets::Socket]) -> Result<(), String> {
+    let t = tuning::get();
+    for u in &cfg.unix_listens {
+        let path = &u.path;
+        let is = |a: &sockets::Addr| matches!(a, sockets::Addr::Unix(p) if p == path);
+        if cfg.sites.is_empty() {
+            return Err(format!("listen unix:{path}: no site with TLS to serve there"));
+        }
+        if socks.iter().any(|s| is(&s.listen)) {
+            return Err(format!("unix:{path}: a site listens on it, and the file of sockets has it too: take it out of there"));
+        }
+        if cfg.streams.iter().any(|s| is(&s.listen)) {
+            return Err(format!("unix:{path}: a `listen` and a `stream` on one socket"));
+        }
+        for (what, at) in [("status_listen", &t.status_listen), ("api_listen", &t.api_listen)] {
+            if at.as_deref().and_then(|a| a.strip_prefix("unix:")) == Some(path) {
+                return Err(format!("unix:{path}: a site listens on it, and settings.conf's {what} too"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sockets passed on as they are: unix-sockets' and the config's.
 fn wanted_sockets(a: &Args, cfg: &config::Config) -> Vec<sockets::Socket> {
-    match sockets::desired(&a.sockets, &cfg.unix_listens) {
+    match sockets::load(&a.sockets) {
         Ok(mut list) => {
             // HAProxy's mode tcp frontends: the config's own sockets, after the file's.
             for s in &cfg.streams {
@@ -317,18 +344,23 @@ fn run(a: Args) {
             std::process::exit(1);
         }
     };
-    // The command line's ports, else the config's, else 443 and 80; a config whose sites
-    // listen on Unix sockets alone gets a port of its own on 127.0.0.1, 443 left free.
+    // The command line's ports, else the config's, else 443 and 80; a config without a TLS
+    // port for its sites (Unix sockets, quic-only) leaves 443 free.
     let local = cfg.https_local;
     let mut https_port = a.https_port.or(cfg.https_port).unwrap_or(if local { 0 } else { 443 });
     let http_port = a.http_port.or(cfg.http_port).unwrap_or(80);
     // `listen 127.0.0.1:4000 http`: the main plain port on loopback alone, unless the command
     // line moved it.
     let http_local = cfg.http_local && Some(http_port) == cfg.http_port;
+    sockets::tidy(&a.sockets);
     let first_sockets = wanted_sockets(&a, &cfg);
+    let first_unix = cfg.unix_listens.clone();
     // No sites (HAProxy's mode tcp alone): no TLS port, the ports are the sockets'.
-    let serve_https = !cfg.sites.is_empty();
-    let http_port = if serve_https || cfg.redirect.is_some() || !cfg.http_sites.is_empty() { http_port } else { 0 };
+    let has_sites = !cfg.sites.is_empty();
+    // Sites on Unix sockets alone need no TLS port either, unless something is passed to `self`
+    // or the port is named.
+    let serve_https = has_sites && !(local && !first_unix.is_empty() && a.https_port.is_none() && !first_sockets.iter().any(sockets::Socket::to_self));
+    let http_port = if has_sites || cfg.redirect.is_some() || !cfg.http_sites.is_empty() { http_port } else { 0 };
     let http_more = cfg.http_listens.clone();
     let https_more = cfg.https_more.clone();
     let https_local_ports = cfg.https_local_ports.clone();
@@ -373,13 +405,14 @@ fn run(a: Args) {
         }
         socks.push((https, http));
     }
-    for (i, (https, http)) in socks.into_iter().enumerate() {
+    let (mut unix, lines) = unix::Listeners::new(workers);
+    for (i, ((https, http), line)) in socks.into_iter().zip(lines).enumerate() {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-                rt.block_on(server::worker(shared, https, http));
+                rt.block_on(server::worker(shared, https, http, line));
             })
             .expect("thread");
     }
@@ -390,7 +423,7 @@ fn run(a: Args) {
     };
     let socket_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(socket_workers).thread_name("sockets").enable_all().build().expect("runtime");
     let mut running = sockets::Running::default();
-    sockets::OWN_PORT.store(https_port, std::sync::atomic::Ordering::Relaxed);
+    sockets::OWN_PORT.store(if serve_https { https_port } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     for e in running.apply(first_sockets, socket_rt.handle()) {
         log::info(&format!("Error: {e}"));
     }
@@ -405,6 +438,16 @@ fn run(a: Args) {
                 std::process::exit(1);
             }
         }
+    }
+    // The sites' Unix sockets, the last of what may fail the start: no file is left behind by one.
+    let errors = unix.apply(&first_unix, &sockets_handle);
+    if !errors.is_empty() {
+        for e in errors {
+            log::info(&format!("Error: {e}"));
+        }
+        unix.close_gone(&[]);
+        running.close_all(&sockets_handle);
+        std::process::exit(1);
     }
     // Certificates Argentum issues itself (tls letsencrypt, tls cloudflare): issued and renewed.
     acme::start(&sockets_handle, shared.routes.clone());
@@ -425,7 +468,11 @@ fn run(a: Args) {
     let pidfile = PIDFILES.iter().find(|p| std::fs::write(p, &pid).is_ok());
     let mut nofile = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) };
-    log::info(&format!("Argentum {} on {}:{} and :{}, {workers} workers, {} open files", env!("CARGO_PKG_VERSION"), if local { "127.0.0.1" } else { "" }, https_port, http_port, nofile.rlim_cur));
+    let mut on: Vec<String> = first_unix.iter().map(|u| format!("unix:{}", u.path)).collect();
+    if serve_https || on.is_empty() {
+        on.insert(0, format!("{}:{https_port}", if local { "127.0.0.1" } else { "" }));
+    }
+    log::info(&format!("Argentum {} on {} and :{}, {workers} workers, {} open files", env!("CARGO_PKG_VERSION"), on.join(", "), http_port, nofile.rlim_cur));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async move {
@@ -455,11 +502,17 @@ fn run(a: Args) {
                         if let Err(e) = tls::set_mtls(&cfg, resolver.clone()) {
                             log::info(&format!("Error: client certificates: {e}: the old ones stay"));
                         }
+                        // A path may go from one kind of socket to the other: first what goes.
+                        unix.close_gone(&cfg.unix_listens);
                         for e in running.apply(wanted_sockets(&a, &cfg), &sockets_handle) {
                             log::info(&format!("Error: {e}"));
                         }
                         let n = cfg.sites.len();
+                        let sites_unix = cfg.unix_listens.clone();
                         shared.routes.store(Arc::new(proxy::Compiled::new(cfg)));
+                        for e in unix.apply(&sites_unix, &sockets_handle) {
+                            log::info(&format!("Error: {e}"));
+                        }
                         api::GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         api::loaded();
                         log::detail(&format!("reloaded: {n} sites"));
@@ -480,6 +533,7 @@ fn run(a: Args) {
             }
         }
         running.close_all(&sockets_handle);
+        unix.close_gone(&[]);
         // stop_grace: no new connections (the listeners close, HTTP/3 takes none), the open ones
         // told to finish and given this long; a second signal ends it at once.
         let grace = tuning::get().stop_grace;

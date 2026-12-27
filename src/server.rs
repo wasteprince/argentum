@@ -12,9 +12,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 use crate::proxy::{Compiled, Conn};
+use crate::sock::Sock;
 
 /// Client connections open now (settings.conf's max_connections).
 pub static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -80,7 +81,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<T> {
     }
 }
 
-struct OpenSlot;
+pub struct OpenSlot;
 
 impl Drop for OpenSlot {
     fn drop(&mut self) {
@@ -89,7 +90,7 @@ impl Drop for OpenSlot {
 }
 
 /// A place for one more connection, unless max_connections is reached.
-fn take_slot() -> Option<OpenSlot> {
+pub fn take_slot() -> Option<OpenSlot> {
     let max = crate::tuning::get().max_connections;
     ACCEPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let n = OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -158,9 +159,9 @@ fn builder(h1: bool, h2: bool, t: &crate::tuning::Tuning) -> auto::Builder<Tokio
     }
 }
 
-/// Runs a worker: accepts on its own sockets until the stop, then serves what it has till the
-/// process ends.
-pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http: Vec<std::net::TcpListener>) {
+/// Runs a worker: accepts on its own sockets until the stop, and takes the connections of the Unix
+/// sockets dealt to it, then serves what it has till the process ends.
+pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http: Vec<std::net::TcpListener>, unix: crate::unix::Line) {
     for http in http {
         let shared = shared.clone();
         let http = TcpListener::from_std(http).expect("listener");
@@ -214,6 +215,7 @@ pub async fn worker(shared: Arc<Shared>, https: Vec<std::net::TcpListener>, http
         let shared = shared.clone();
         tokio::spawn(accept_tls(shared, TcpListener::from_std(l).expect("listener")));
     }
+    tokio::spawn(take_unix(shared, unix));
     // The runtime lives till the process ends: the connections are its tasks.
     std::future::pending::<()>().await;
 }
@@ -283,7 +285,9 @@ async fn accept_tls(shared: Arc<Shared>, https: TcpListener) {
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(shared, s, peer, slot).await {
+            // Gone already; its port says whether the PROXY header is a must, so not without it.
+            let Ok(local) = s.local_addr() else { return };
+            if let Err(e) = serve(shared, Sock::Tcp(s), Came::Port { peer, local }, slot).await {
                 crate::log::error("connection", &e);
             }
         });
@@ -293,6 +297,36 @@ async fn accept_tls(shared: Arc<Shared>, https: TcpListener) {
         tokio::task::yield_now().await;
     }
 }
+
+/// The Unix sockets' connections dealt to this worker (src/unix.rs), one a turn as on the ports.
+async fn take_unix(shared: Arc<Shared>, mut line: crate::unix::Line) {
+    while let Some(crate::unix::Given { stream, listen, slot }) = line.recv().await {
+        let s = match UnixStream::from_std(stream) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log::error("accept", &format!("unix:{}: {e}", listen.path));
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve(shared, Sock::Unix(s), Came::Unix(listen), slot).await {
+                crate::log::error("connection", &e);
+            }
+        });
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Where a connection came: to a port, or to a Unix socket.
+enum Came {
+    Port { peer: SocketAddr, local: SocketAddr },
+    Unix(Arc<crate::config::UnixListen>),
+}
+
+/// The client of a connection to a Unix socket that names nobody: 0.0.0.0, no one's address and in
+/// no list of the trusted.
+const NOBODY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
 
 /// Little unsent data in the kernel: the next stream's bytes are not stuck behind a bulk one's,
 /// so a VPN's interactive traffic (and a page) does not lag behind a download on the same
@@ -340,7 +374,7 @@ fn notsent_lowat(s: &TcpStream, bytes: usize) {
 /// The client of a connection: its peer, or whom the PROXY header of the balancer in front names
 /// where the port takes one. None: closed without a word (no header where the port must have
 /// one, a broken one, none in time, or the peer gone).
-async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: SocketAddr, local: SocketAddr) -> Result<Option<SocketAddr>, String> {
+async fn front_client<S: crate::sock::Peek>(cfg: &crate::config::Config, s: &mut S, peer: SocketAddr, local: SocketAddr) -> Result<Option<SocketAddr>, String> {
     let peer_ip = crate::config::canon(peer.ip());
     let client = SocketAddr::new(peer_ip, peer.port());
     // Port 0 in the config: the Unix sockets' own TLS port.
@@ -354,8 +388,7 @@ async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: Sock
     if !believed && !required {
         return Ok(Some(client));
     }
-    let wait = if front.proxy_timeout_ms > 0 { Duration::from_millis(front.proxy_timeout_ms) } else { crate::tuning::get().proxy_protocol_timeout };
-    match crate::proxyproto::read_header(s, wait).await {
+    match crate::proxyproto::read_header(s, header_wait(front)).await {
         Ok(crate::proxyproto::Header::Client(a)) if believed => Ok(Some(SocketAddr::new(crate::config::canon(a.ip()), a.port()))),
         Ok(crate::proxyproto::Header::Client(_)) | Ok(crate::proxyproto::Header::Local) => Ok(Some(client)),
         // A prober that speaks first, as a client without a balancer would.
@@ -367,15 +400,45 @@ async fn front_client(cfg: &crate::config::Config, s: &mut TcpStream, peer: Sock
     }
 }
 
-async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: OpenSlot) -> Result<(), String> {
-    s.set_nodelay(crate::tuning::get().tcp_nodelay).ok();
-    low_latency(&s, &crate::tuning::get());
-    let local = s.local_addr().map_err(|e| e.to_string())?;
+/// How long a PROXY header may take.
+fn header_wait(front: &crate::config::Front) -> Duration {
+    if front.proxy_timeout_ms > 0 { Duration::from_millis(front.proxy_timeout_ms) } else { crate::tuning::get().proxy_protocol_timeout }
+}
+
+/// The client of a connection to a Unix socket: whom its PROXY header names, whatever networks
+/// `proxy-protocol from` has (the socket's peer has no address; who may connect is the file's
+/// mode). A header that names nobody (LOCAL, UNKNOWN), or none where it may be missing: NOBODY.
+/// None: closed without a word, as on a port.
+async fn unix_client(cfg: &crate::config::Config, s: &mut Sock, l: &crate::config::UnixListen) -> Result<Option<SocketAddr>, String> {
+    use crate::proxyproto::Header;
+    match crate::proxyproto::read_header(s, header_wait(&cfg.front)).await {
+        Ok(Header::Client(a)) => Ok(Some(SocketAddr::new(crate::config::canon(a.ip()), a.port()))),
+        Ok(Header::Local) => Ok(Some(NOBODY)),
+        Ok(Header::Missing) => Ok((!l.proxy_required).then_some(NOBODY)),
+        Err(e) if l.proxy_required || matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut) => Ok(None),
+        Err(e) => Err(format!("unix:{}: PROXY: {e}", l.path)),
+    }
+}
+
+async fn serve(shared: Arc<Shared>, mut s: Sock, came: Came, slot: OpenSlot) -> Result<(), String> {
+    if let Some(s) = s.tcp() {
+        s.set_nodelay(crate::tuning::get().tcp_nodelay).ok();
+        low_latency(s, &crate::tuning::get());
+    }
     let compiled = shared.routes.load_full();
-    let front = &compiled.cfg.front;
-    let peer_ip = crate::config::canon(peer.ip());
-    let Some(client) = front_client(&compiled.cfg, &mut s, peer, local).await? else { return Ok(()) };
-    let trusted = front.trusted.iter().any(|n| n.contains(client.ip()) || n.contains(peer_ip));
+    let listed = |ip| compiled.cfg.front.trusted.iter().any(|n| n.contains(ip));
+    let (client, local, trusted) = match &came {
+        Came::Port { peer, local } => {
+            let Some(client) = front_client(&compiled.cfg, &mut s, *peer, *local).await? else { return Ok(()) };
+            (client, *local, listed(client.ip()) || listed(crate::config::canon(peer.ip())))
+        }
+        Came::Unix(l) => {
+            let Some(client) = unix_client(&compiled.cfg, &mut s, l).await? else { return Ok(()) };
+            // No address and no port of its own; the client's family, for a header to an upstream.
+            let local = SocketAddr::new(if client.is_ipv4() { NOBODY.ip() } else { std::net::Ipv6Addr::UNSPECIFIED.into() }, 0);
+            (client, local, !client.ip().is_unspecified() && listed(client.ip()))
+        }
+    };
     let (h1, h2) = (compiled.cfg.h1, compiled.cfg.h2);
     drop(compiled);
     // A name no site has, or none: Caddy's alert, no handshake.
@@ -416,8 +479,10 @@ async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: Op
     // was known).
     let tn = crate::tuning::for_host(sni.as_deref());
     if !Arc::ptr_eq(&tn, &crate::tuning::get()) {
-        tls.get_ref().0.set_nodelay(tn.tcp_nodelay).ok();
-        low_latency(tls.get_ref().0, &tn);
+        if let Some(s) = tls.get_ref().0.tcp() {
+            s.set_nodelay(tn.tcp_nodelay).ok();
+            low_latency(s, &tn);
+        }
     }
     let client_cert = site_tls.as_ref().map(|s| Arc::new(crate::tls::client_cert(s, tls.get_ref().1.peer_certificates())));
     let conn = Arc::new(Conn { peer: client, local, trusted, sni, client_cert });
@@ -428,7 +493,9 @@ async fn serve(shared: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, slot: Op
         _ => None,
     };
     // No ALPN: HTTP/1.1, unless the client sends HTTP/2's preface (rare enough to leave as it is).
-    notsent_lowat_for(tls.get_ref().0, &tn, alpn_h2 == Some(true));
+    if let Some(s) = tls.get_ref().0.tcp() {
+        notsent_lowat_for(s, &tn, alpn_h2 == Some(true));
+    }
     let busy = crate::busy::Busy::new(alpn_h2);
     let held = busy.clone();
     let once = tn.idle_timeout.is_zero();

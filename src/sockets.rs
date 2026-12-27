@@ -11,9 +11,8 @@
 //! <where>: a TCP address (`:port`, `host:port`, `[::]:port`), a Unix socket (`/path`, with
 //! `,0666` the mode to make it with, `unix:/path`, `unix//path`), or an abstract one (`@name`,
 //! `@@name` padded as Xray makes it). Several `to`: taken in turn.
-//! `to self`: into Argentum's own TLS port, as a site's `listen unix:` (nginx) or
-//! `bind unix//` (Caddy) does. Those the main config names are written here on their own, in a
-//! block Argentum keeps (between its BEGIN and END lines), and made with the rest.
+//! `to self`: into Argentum's own TLS port. The sockets the sites listen on (`listen unix:` in
+//! argentum.conf) are not here: src/unix.rs.
 //! Options: `proxy_protocol v1|v2` sends the client's address first; `accept_proxy` takes it
 //! from a balancer in front (TCP only); `mode 0660` for a Unix socket's file.
 
@@ -38,7 +37,7 @@ pub enum Addr {
     Own,
 }
 
-/// The port `self` is: Argentum's TLS port, set once it listens.
+/// The port `self` is: Argentum's TLS port, set once it listens; 0: it has none.
 pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(443);
 /// Connections passed on now (the stop waits for them, up to stop_grace).
 pub static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -88,6 +87,13 @@ pub struct SniRoute {
     pub names: Vec<String>,
     pub to: Vec<Addr>,
     pub proxy_protocol: u8,
+}
+
+impl Socket {
+    /// Whether it passes anything into Argentum's own TLS port.
+    pub fn to_self(&self) -> bool {
+        self.to.contains(&Addr::Own) || self.sni.iter().any(|r| r.to.contains(&Addr::Own))
+    }
 }
 
 /// A mode from `,0666` at the end of a path.
@@ -181,95 +187,53 @@ pub fn parse(text: &str) -> Result<Vec<Socket>, String> {
     Ok(out)
 }
 
-pub fn load(path: &str) -> Result<Vec<Socket>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(t) => parse(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{path}: {e}")),
-    }
-}
-
 const BEGIN: &str = "# BEGIN Argentum: the Unix sockets the main config listens on (kept by Argentum)";
 const END: &str = "# END Argentum";
 
-/// The file's text with the block of the main config's sockets made anew: one `listen ... to
-/// self` for each the file does not have by hand. None: the block is as it should be.
-pub fn with_found(text: &str, found: &[crate::config::UnixListen]) -> Option<String> {
+/// The text without the block Argentum up to 0.2.4 kept in the file: the main config's `listen
+/// unix:`, passed on to its TLS port. It listens on them itself now. None: no such block.
+fn without_block(text: &str) -> Option<String> {
     let mut own = Vec::new();
     let mut inside = false;
+    let mut had = false;
     for l in text.lines() {
-        if l.trim() == BEGIN {
-            inside = true;
-            continue;
+        match l.trim() {
+            BEGIN => (inside, had) = (true, true),
+            END if inside => inside = false,
+            _ if !inside => own.push(l),
+            _ => {}
         }
-        if inside {
-            if l.trim() == END {
-                inside = false;
-            }
-            continue;
-        }
-        own.push(l);
     }
-    let by_hand = parse(&own.join("\n")).unwrap_or_default();
-    let mut block = Vec::new();
-    for u in found {
-        if by_hand.iter().any(|s| s.listen == Addr::Unix(u.path.clone())) {
-            continue;
-        }
-        let mode = match u.mode {
-            Some(m) if !u.path.starts_with('@') => format!(",{m:04o}"),
-            _ => String::new(),
-        };
-        block.push(format!("listen {}{mode} to self", u.path));
+    if !had {
+        return None;
     }
     while own.last().is_some_and(|l| l.trim().is_empty()) {
         own.pop();
     }
     let mut out = own.join("\n");
-    if !block.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(BEGIN);
-        out.push('\n');
-        out.push_str(&block.join("\n"));
-        out.push('\n');
-        out.push_str(END);
-    }
     if !out.is_empty() {
         out.push('\n');
     }
-    if out == text {
-        None
-    } else {
-        Some(out)
+    Some(out)
+}
+
+/// The file's sockets; none if there is no file.
+pub fn load(path: &str) -> Result<Vec<Socket>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => parse(&without_block(&t).unwrap_or(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{path}: {e}")),
     }
 }
 
-/// The sockets to run: the file's, with the main config's own written into it (and taken
-/// anyway if the file cannot be written, a read-only mount).
-pub fn desired(path: &str, found: &[crate::config::UnixListen]) -> Result<Vec<Socket>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{path}: {e}")),
-    };
-    let text = match with_found(&text, found) {
-        Some(new) => {
-            let p = std::path::Path::new(path);
-            if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir).ok();
-            }
-            if let Err(e) = std::fs::write(p, &new) {
-                crate::log::error("sockets file", &format!("{path}: {e}: its sockets are made all the same"));
-            } else {
-                crate::log::info(&format!("{path}: the main config's Unix sockets written"));
-            }
-            new
+/// Takes the old versions' block out of the file; it counts for nothing where the file cannot be
+/// written.
+pub fn tidy(path: &str) {
+    if let Some(new) = std::fs::read_to_string(path).ok().and_then(|t| without_block(&t)) {
+        if std::fs::write(path, new).is_ok() {
+            crate::log::info(&format!("{path}: the block of the main config's Unix sockets taken out: Argentum listens on them itself"));
         }
-        None => text,
-    };
-    parse(&text)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -281,7 +245,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 /// The sockets that run: each with its accept loop, closed when it leaves the file.
 #[derive(Default)]
 pub struct Running {
-    live: HashMap<Socket, JoinHandle<()>>,
+    /// Its accept loop, and its file if it is a Unix one.
+    live: HashMap<Socket, (JoinHandle<()>, Option<crate::unix::File>)>,
 }
 
 impl Running {
@@ -290,15 +255,13 @@ impl Running {
     pub fn apply(&mut self, want: Vec<Socket>, rt: &tokio::runtime::Handle) -> Vec<String> {
         let mut errors = Vec::new();
         let keep: Vec<Socket> = want.clone();
-        self.live.retain(|s, h| {
+        self.live.retain(|s, (h, file)| {
             let stays = keep.contains(s);
             if !stays {
-                h.abort();
-                if let Addr::Unix(p) = &s.listen {
-                    if !p.starts_with('@') {
-                        std::fs::remove_file(p).ok();
-                    }
+                if let Some(f) = file {
+                    f.remove();
                 }
+                h.abort();
             }
             stays
         });
@@ -312,17 +275,17 @@ impl Running {
                     Ok(u) => {
                         crate::log::info(&format!("socket udp {} to {}", s.listen, s.to.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")));
                         let s2 = s.clone();
-                        self.live.insert(s, rt.spawn(serve_udp(u, Arc::new(s2))));
+                        self.live.insert(s, (rt.spawn(serve_udp(u, Arc::new(s2))), None));
                     }
                     Err(e) => errors.push(format!("socket udp {}: {e}", s.listen)),
                 }
                 continue;
             }
             match bind(&s) {
-                Ok(l) => {
+                Ok((l, file)) => {
                     crate::log::info(&format!("socket {} to {}", s.listen, s.to.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")));
                     let s2 = s.clone();
-                    self.live.insert(s, rt.spawn(serve(l, Arc::new(s2))));
+                    self.live.insert(s, (rt.spawn(serve(l, Arc::new(s2))), file));
                 }
                 Err(e) => errors.push(format!("socket {}: {e}", s.listen)),
             }
@@ -404,7 +367,7 @@ enum Listener {
     Unix(UnixListener),
 }
 
-fn bind(s: &Socket) -> std::io::Result<Listener> {
+fn bind(s: &Socket) -> std::io::Result<(Listener, Option<crate::unix::File>)> {
     match &s.listen {
         Addr::Own => Err(std::io::Error::other("self is not a place to listen on")),
         Addr::Tcp(a) => {
@@ -415,48 +378,11 @@ fn bind(s: &Socket) -> std::io::Result<Listener> {
             sock.bind(&addr.into())?;
             sock.listen(crate::tuning::get().listen_backlog)?;
             sock.set_nonblocking(true)?;
-            Ok(Listener::Tcp(TcpListener::from_std(sock.into())?))
+            Ok((Listener::Tcp(TcpListener::from_std(sock.into())?), None))
         }
         Addr::Unix(p) => {
-            if let Some(name) = p.strip_prefix('@') {
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::linux::net::SocketAddrExt;
-                    let bytes = match name.strip_prefix('@') {
-                        Some(n) => {
-                            let mut b = n.as_bytes().to_vec();
-                            b.resize(107, 0);
-                            b
-                        }
-                        None => name.as_bytes().to_vec(),
-                    };
-                    let a = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
-                    let l = std::os::unix::net::UnixListener::bind_addr(&a)?;
-                    l.set_nonblocking(true)?;
-                    return Ok(Listener::Unix(UnixListener::from_std(l)?));
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = name;
-                    return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "abstract sockets are Linux's"));
-                }
-            }
-            // A file left by a run before: a socket nobody answers on is taken over.
-            if std::path::Path::new(p).exists() {
-                if std::os::unix::net::UnixStream::connect(p).is_ok() {
-                    return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "another program listens on it"));
-                }
-                std::fs::remove_file(p)?;
-            }
-            if let Some(dir) = std::path::Path::new(p).parent() {
-                std::fs::create_dir_all(dir).ok();
-            }
-            let l = UnixListener::bind(p)?;
-            if let Some(m) = s.mode {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(p, std::fs::Permissions::from_mode(m))?;
-            }
-            Ok(Listener::Unix(l))
+            let (l, file) = crate::unix::bind(p, s.mode)?;
+            Ok((Listener::Unix(UnixListener::from_std(l)?), Some(file)))
         }
     }
 }
@@ -568,7 +494,11 @@ async fn connect(to: &Addr) -> std::io::Result<Box<dyn Io>> {
             }
             Addr::Unix(p) => Ok(Box::new(crate::upstream::connect_unix(p).await?) as Box<dyn Io>),
             Addr::Own => {
-                let t = TcpStream::connect(("127.0.0.1", OWN_PORT.load(Ordering::Relaxed))).await?;
+                let port = OWN_PORT.load(Ordering::Relaxed);
+                if port == 0 {
+                    return Err(std::io::Error::other("Argentum started without a TLS port: a restart opens one"));
+                }
+                let t = TcpStream::connect(("127.0.0.1", port)).await?;
                 t.set_nodelay(true).ok();
                 Ok(Box::new(t) as Box<dyn Io>)
             }
@@ -606,21 +536,23 @@ mod tests {
         }
     }
 
+    /// What 0.2.4 wrote of the main config's sockets is not taken, and goes; the rest stays.
     #[test]
-    fn keeps_the_config_s_sockets_in_its_block() {
-        use crate::config::UnixListen;
-        let found = vec![UnixListen { path: "/dev/shm/nginx.sock".into(), mode: Some(0o666) }, UnixListen { path: "/dev/shm/by-hand.sock".into(), mode: None }];
+    fn the_old_block_goes() {
         let mine = "# mine\nlisten /dev/shm/by-hand.sock to 127.0.0.1:1\n";
-        let t = with_found(mine, &found).unwrap();
-        assert!(t.starts_with(mine), "{t}");
-        assert!(t.contains("listen /dev/shm/nginx.sock,0666 to self"), "{t}");
-        assert!(!t.contains("by-hand.sock to self"), "{t}");
-        // Made again from the same: nothing to write.
-        assert!(with_found(&t, &found).is_none());
-        // Gone from the config: the block goes, the hand-written lines stay.
-        assert_eq!(with_found(&t, &[]).unwrap(), mine);
-        let all = parse(&t).unwrap();
-        assert_eq!(all[1].to, vec![Addr::Own]);
+        let old = format!("{mine}\n{BEGIN}\nlisten /run/argentum/site.sock,0666 to self\n{END}\n");
+        assert_eq!(without_block(&old).unwrap(), mine);
+        assert!(without_block(mine).is_none());
+        let f = std::env::temp_dir().join(format!("argentum-block-{}", std::process::id()));
+        std::fs::write(&f, &old).unwrap();
+        let path = f.to_str().unwrap();
+        assert_eq!(load(path).unwrap().len(), 1);
+        tidy(path);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), mine);
+        std::fs::remove_file(&f).ok();
+        assert!(load(path).unwrap().is_empty());
+        let s = parse("listen /run/a.sock to self\n").unwrap();
+        assert!(s[0].to_self());
         assert!(parse("listen self to :1").is_err());
     }
 

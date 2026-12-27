@@ -643,7 +643,10 @@ struct Ports {
 }
 
 struct Listen {
-    unix: Option<(String, Option<u32>)>,
+    /// Where it is written, for messages.
+    line: usize,
+    file: String,
+    unix: Option<UnixListen>,
     port: u16,
     plain: bool,
     quic: bool,
@@ -2095,7 +2098,10 @@ impl P {
                 }
                 l.mark_pp(ports);
             } else {
-                add_tls_listen(l, cfg, ports);
+                if b.scope.tls_off && l.unix.is_some() {
+                    return Err(Error { line: l.line, msg: format!("{}: listen: a Unix socket serves TLS, and this site has `tls off`", l.file) });
+                }
+                add_tls_listen(l, cfg, ports)?;
             }
         }
         // A site whose `listen` lines are all plain HTTP (hysteria2's masquerade on 127.0.0.1:4000)
@@ -2413,10 +2419,11 @@ fn retry_of(d: &Dir) -> Result<Retry, Error> {
     Ok((tries, status, within))
 }
 
-/// `listen ADDR [http|tls] [quic|quic-only] [proxy-protocol [optional]] [local] [mode 0666]`.
+/// `listen ADDR [http|tls] [quic|quic-only] [proxy-protocol [optional]] [local]`,
+/// `listen unix:/PATH[,0666] [tls] [proxy-protocol [optional]] [mode 0666]`.
 fn listen_of(d: &Dir) -> Result<Listen, Error> {
     let Some(addr) = d.arg(0) else { return fail(d, "порт, host:port или unix:/путь") };
-    let mut l = Listen { unix: None, port: 0, plain: false, quic: false, quic_only: false, pp: false, pp_optional: false, local: false };
+    let mut l = Listen { line: d.line, file: d.file.clone(), unix: None, port: 0, plain: false, quic: false, quic_only: false, pp: false, pp_optional: false, local: false };
     let mut explicit = None;
     let mut mode = None;
     let mut o = Opts::new(d, &d.args[1..]);
@@ -2432,7 +2439,7 @@ fn listen_of(d: &Dir) -> Result<Listen, Error> {
             "proxy-protocol" | "accept-proxy" => l.pp = true,
             "optional" => l.pp_optional = true,
             "local" => l.local = true,
-            "mode" => mode = Some(u32::from_str_radix(&o.val(&k)?, 8).map_err(|_| Error { line: d.line, msg: format!("{}: listen: mode: не права", d.file) })?),
+            "mode" => mode = Some(u32::from_str_radix(&o.val(&k)?, 8).ok().filter(|m| *m <= 0o777).ok_or_else(|| Error { line: d.line, msg: format!("{}: listen: mode: не права (0660)", d.file) })?),
             other => return fail(d, format!("{other}: http, tls, quic, quic-only, proxy-protocol [optional], local, mode")),
         }
     }
@@ -2455,8 +2462,32 @@ fn listen_of(d: &Dir) -> Result<Listen, Error> {
         if l.quic {
             return fail(d, "quic: on a UDP port, not a Unix socket");
         }
-        l.unix = Some((u.trim_start_matches("unix:").to_string(), mode.or(m).or(Some(0o666))));
+        if l.local {
+            return fail(d, "local: a port's; a Unix socket is always this machine's");
+        }
+        let path = u.trim_start_matches("unix:").to_string();
+        let mode = match (mode, m) {
+            (Some(a), Some(b)) if a != b => return fail(d, "two modes: `unix:/path,0660` or `mode 0660`"),
+            (a, b) => a.or(b),
+        };
+        if m.is_some_and(|m| m > 0o777) {
+            return fail(d, "mode: не права (0660)");
+        }
+        let named = path.starts_with('@');
+        if named && mode.is_some() {
+            return fail(d, "mode: an abstract socket has no file");
+        }
+        if path.trim_start_matches('@').is_empty() || path.ends_with('/') {
+            return fail(d, format!("{addr}: не путь к сокету"));
+        }
+        if path.trim_start_matches('@').len() > crate::unix::PATH_MAX {
+            return fail(d, format!("{addr}: longer than {} bytes, the most a socket's path may have", crate::unix::PATH_MAX));
+        }
+        l.unix = Some(UnixListen { path, mode: if named { None } else { mode.or(Some(0o666)) }, proxy_required: l.pp && !l.pp_optional });
         return Ok(l);
+    }
+    if mode.is_some() {
+        return fail(d, "mode: a Unix socket's file has one, a port has not");
     }
     let (host, port) = if addr.bytes().all(|b| b.is_ascii_digit()) {
         ("", addr)
@@ -2524,25 +2555,26 @@ fn acme_order(d: &Dir, how: AcmeHow, dom: Option<String>, hosts: &[String], rege
     Ok(crate::config::Acme { how, names: sorted, dir: format!("{base}/certs/{key}") })
 }
 
-fn add_tls_listen(l: &Listen, cfg: &mut Config, ports: &mut Ports) {
+fn add_tls_listen(l: &Listen, cfg: &mut Config, ports: &mut Ports) -> Result<(), Error> {
     match &l.unix {
-        Some((path, mode)) => {
-            let u = UnixListen { path: path.clone(), mode: *mode };
-            if !cfg.unix_listens.contains(&u) {
-                cfg.unix_listens.push(u);
-            }
-        }
+        // The same one in several sites is one socket, as a port is.
+        Some(u) => match cfg.unix_listens.iter().find(|x| x.path == u.path) {
+            Some(x) if x != u => return Err(Error { line: l.line, msg: format!("{}: listen: unix:{}: already there with another mode or proxy-protocol", l.file, u.path) }),
+            Some(_) => {}
+            None => cfg.unix_listens.push(u.clone()),
+        },
         None => {
             if l.quic && !ports.quic.iter().any(|q| q.0 == l.port) {
                 ports.quic.push((l.port, l.local));
             }
             if l.quic_only {
-                return;
+                return Ok(());
             }
             ports.tls.push((l.port, l.local));
             l.mark_pp(ports);
         }
     }
+    Ok(())
 }
 
 /// Адрес проброса: порт (`[::]:порт` для прослушивания, `127.0.0.1:порт` для цели), host:port,
@@ -2619,7 +2651,7 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
                     }
                     l.mark_pp(&mut ports);
                 } else {
-                    add_tls_listen(&l, &mut cfg, &mut ports);
+                    add_tls_listen(&l, &mut cfg, &mut ports)?;
                 }
             }
             "http" => match d.args.as_slice() {
@@ -2746,8 +2778,8 @@ fn build(top: &[Dir]) -> Result<Config, Error> {
     tls.dedup();
     cfg.https_local_ports = tls.iter().copied().filter(|p| ports.tls.iter().filter(|(q, _)| q == p).all(|(_, l)| *l)).collect();
     match tls.as_slice() {
-        // Sites on Unix sockets alone or on `quic-only` ports alone: a TLS port of their own on
-        // 127.0.0.1; neither 443 nor the HTTP/3 port is taken on TCP.
+        // Sites on Unix sockets alone or on `quic-only` ports alone: neither 443 nor the HTTP/3
+        // port is taken on TCP.
         [] if !cfg.unix_listens.is_empty() || !ports.quic.is_empty() => cfg.https_local = true,
         [] => {}
         [one] => cfg.https_port = Some(*one),
@@ -3029,7 +3061,7 @@ stream 9443 accept-proxy {
         assert_eq!(c.redirect.as_ref().unwrap().code, 301);
         assert_eq!(c.http_port, Some(80));
         assert!(c.http_listens.contains(&(8080, true)) && c.http_listens.iter().any(|x| x.0 == 8081));
-        assert_eq!(c.unix_listens, vec![UnixListen { path: "/dev/shm/a.sock".into(), mode: Some(0o660) }]);
+        assert_eq!(c.unix_listens, vec![UnixListen { path: "/dev/shm/a.sock".into(), mode: Some(0o660), proxy_required: false }]);
         assert_eq!(c.caches[0].name, "main");
         assert_eq!(c.types.get("bar").map(String::as_str), Some("text/x-foo"));
         assert!(c.defs.maps.contains_key("conn") && c.defs.maps.contains_key("bucket") && c.defs.geos.contains_key("office"));
@@ -3162,5 +3194,31 @@ stream 9443 accept-proxy {
         let c = parse_str("tls a b\nlisten unix:/dev/shm/n.sock\nsite x { proxy 127.0.0.1:1 }\n").unwrap();
         assert!(c.https_local);
         assert_eq!(c.http_port, Some(0));
+    }
+
+    #[test]
+    fn unix_listens() {
+        let one = |l: &str| parse_str(&format!("tls a b\n{l}\nsite x {{ respond 200 }}\n")).map(|c| c.unix_listens);
+        let u = |path: &str, mode, proxy_required| UnixListen { path: path.into(), mode, proxy_required };
+        assert_eq!(one("listen unix:/run/s.sock").unwrap(), [u("/run/s.sock", Some(0o666), false)]);
+        assert_eq!(one("listen /run/s.sock,0660 tls proxy-protocol").unwrap(), [u("/run/s.sock", Some(0o660), true)]);
+        assert_eq!(one("listen unix:/run/s.sock mode 0600 proxy-protocol optional").unwrap(), [u("/run/s.sock", Some(0o600), false)]);
+        assert_eq!(one("listen @@s proxy-protocol").unwrap(), [u("@@s", None, true)]);
+        // The PROXY mark is the socket's own: the ports beside it take no header.
+        let c = parse_str("tls a b\nlisten 443\nlisten unix:/run/s.sock proxy-protocol\nsite x { respond 200 }\n").unwrap();
+        assert!(c.pp_ports.is_empty() && c.front.proxy_protocol.is_none());
+        // One socket for several sites; two different ones on a path are a mistake.
+        let two = |a: &str, b: &str| parse_str(&format!("tls a b\nsite x {{\n listen unix:/run/s.sock {a}\n respond 200\n}}\nsite y {{\n listen unix:/run/s.sock {b}\n respond 200\n}}\n"));
+        assert_eq!(two("proxy-protocol", "proxy-protocol").unwrap().unix_listens.len(), 1);
+        assert_eq!(two("proxy-protocol", "").unwrap_err().line, 7);
+        assert_eq!(two("mode 0660", "").unwrap_err().line, 7);
+        for bad in ["http", "quic", "quic-only", "local", "mode 9", "mode 1777", "optional", "mode 0660 mode"] {
+            assert_eq!(one(&format!("listen unix:/run/s.sock {bad}")).unwrap_err().line, 2, "{bad}");
+        }
+        for bad in ["unix:run/s.sock", "unix:/run/", "@", "/run/s.sock,0660 mode 0600", "@s mode 0660", "@s,0660", "443 mode 0660", &format!("/{}", "s".repeat(107))] {
+            assert_eq!(one(&format!("listen {bad}")).unwrap_err().line, 2, "{bad}");
+        }
+        assert!(one(&format!("listen /{}", "s".repeat(106))).is_ok());
+        assert!(parse_str("site x {\n tls off\n listen unix:/run/s.sock\n respond 200\n}\n").unwrap_err().msg.contains("tls off"));
     }
 }

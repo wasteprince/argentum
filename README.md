@@ -168,7 +168,8 @@ site vpn.example.com {
 **Проксирование.** HTTP/1.1, h2c, TLS, unix-сокеты, WebSocket, gRPC. Группы серверов с
 балансировкой NGINX Plus (round-robin, least-conn, least-time, ip-hash, consistent hash,
 random-two), health checks, sticky cookies, очереди, повторы, лимиты частоты и соединений, API и
-метрики Prometheus. PROXY protocol v1/v2 в обе стороны.
+метрики Prometheus. PROXY protocol v1/v2 в обе стороны. Сайты слушают TCP-порты и unix-сокеты
+(`listen unix:/run/argentum/site.sock proxy-protocol` — для fallback REALITY).
 
 **Файлы и приложения.** `root`, `alias`, `try`, `browse`, `error-page`; FastCGI/PHP, SCGI, uwsgi;
 дисковый кэш, basic auth, `auth-request`, `mirror`, `replace`, сжатие zstd и gzip.

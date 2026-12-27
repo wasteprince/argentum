@@ -1,6 +1,6 @@
 [package]
 name = "argentum"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Argentum: a fast TLS reverse proxy with its own config format"
 license = "MIT"

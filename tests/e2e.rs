@@ -624,51 +624,450 @@ site a.test {{
     assert!(std::net::UdpSocket::bind(("127.0.0.1", p.https)).is_err());
 }
 
+/// The TCP sockets a process has, in any state.
+fn tcp_sockets(pid: u32) -> usize {
+    let mut tcp = std::collections::HashSet::new();
+    for f in ["tcp", "tcp6"] {
+        for l in std::fs::read_to_string(format!("/proc/{pid}/net/{f}")).unwrap_or_default().lines().skip(1) {
+            tcp.insert(format!("socket:[{}]", l.split_whitespace().nth(9).unwrap_or("")));
+        }
+    }
+    std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().filter_map(|e| std::fs::read_link(e.unwrap().path()).ok()).filter(|l| tcp.contains(l.to_string_lossy().as_ref())).count()
+}
 
-/// Xray's REALITY on 443 falls back to a Unix socket the site listens on (`listen unix:...
-/// proxy-protocol`): Argentum writes the socket into unix-sockets itself, makes it, and
-/// takes TLS through it with the client Xray names in the PROXY header.
+type UnixTls = tokio_rustls::client::TlsStream<tokio::net::UnixStream>;
+
+/// A TLS connection over a Unix socket, these bytes first.
+async fn unix_tls(path: &std::path::Path, alpn: &str, prefix: &[u8]) -> std::io::Result<UnixTls> {
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
+    c.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+    let mut s = tokio::net::UnixStream::connect(path).await?;
+    s.write_all(prefix).await?;
+    tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), s).await
+}
+
+async fn unix_h1(path: &std::path::Path, prefix: &[u8]) -> std::io::Result<hyper::client::conn::http1::SendRequest<ClientBody>> {
+    let io = unix_tls(path, "http/1.1", prefix).await?;
+    let (send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(conn.with_upgrades());
+    Ok(send)
+}
+
+/// A GET over TLS over a Unix socket: the status and the body.
+async fn unix_text(path: &std::path::Path, prefix: &[u8], uri: &str, headers: &[(&str, &str)]) -> std::io::Result<(u16, String)> {
+    let mut c = unix_h1(path, prefix).await?;
+    let mut r = Request::get(uri).header("host", "a.test");
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = c.send_request(r.body(empty()).unwrap()).await.map_err(std::io::Error::other)?;
+    let status = r.status().as_u16();
+    Ok((status, String::from_utf8_lossy(&r.into_body().collect().await.map_err(std::io::Error::other)?.to_bytes()).into_owned()))
+}
+
+/// What a Unix socket gives for these bytes within the time: all there was if it closed, None if
+/// it is still open.
+async fn unix_raw(path: &std::path::Path, send: &[u8], within: Duration) -> Option<Vec<u8>> {
+    let mut s = tokio::net::UnixStream::connect(path).await.unwrap();
+    // It may be closed before it has taken them.
+    let _ = s.write_all(send).await;
+    let mut out = Vec::new();
+    match tokio::time::timeout(within, s.read_to_end(&mut out)).await {
+        // Closed with what was sent unread is a reset.
+        Ok(_) => Some(out),
+        Err(_) => None,
+    }
+}
+
+async fn unix_tunnel(path: &std::path::Path, prefix: &[u8]) -> TokioIo<hyper::upgrade::Upgraded> {
+    let mut c = unix_h1(path, prefix).await.unwrap();
+    let req = Request::get("/assets/v3/connect").header("host", "a.test").header("connection", "Upgrade").header("upgrade", "websocket").body(empty()).unwrap();
+    let r = c.send_request(req).await.unwrap();
+    assert_eq!(r.status(), 101);
+    TokioIo::new(hyper::upgrade::on(r).await.unwrap())
+}
+
+/// Waits till somebody listens on the socket.
+fn listens(path: &std::path::Path) -> bool {
+    (0..200).any(|_| {
+        let ok = std::os::unix::net::UnixStream::connect(path).is_ok();
+        if !ok {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        ok
+    })
+}
+
+/// `argentum run` on the files of a proxy started before.
+fn run_again(dir: &std::path::Path) -> Child {
+    let f = |n: &str| dir.join(n).display().to_string();
+    Command::new(env!("CARGO_BIN_EXE_argentum")).args(["run", "--config", &f("argentum.conf"), "--settings", &f("settings.conf"), "--sockets", &f("socks"), "--workers", "2"]).stderr(Stdio::inherit()).spawn().unwrap()
+}
+
+fn inode(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| m.ino()).unwrap_or(0)
+}
+
+/// A client's PROXY header, the last byte of its address given.
+fn from_client(v: u8, n: u8) -> Vec<u8> {
+    proxy_header(v, SocketAddr::from(([203, 0, 113, n], 51234)), "198.51.100.1:443".parse().unwrap())
+}
+
+/// A site on a Unix socket behind Xray's REALITY (`listen unix:... proxy-protocol`): it takes TLS
+/// there itself, with the client Xray names in the PROXY header, and the process has no TCP
+/// socket at all: neither a port of its own nor connections to one. What 0.2.4 wrote of the
+/// socket into unix-sockets is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_site_on_a_unix_socket_behind_xray() {
-    let site = fake_site().await;
     let dir = std::env::temp_dir().join(format!("argentum-unix-{}", free_port()));
     std::fs::create_dir_all(&dir).unwrap();
     let (cert, key) = certs(&dir);
     let sock = dir.join("site.sock");
+    std::fs::write(dir.join("argentum.conf"), format!("listen unix:{} proxy-protocol\nsite a.test {{\n tls {cert} {key}\n respond 200 \"$remote_addr $proxy_add_x_forwarded_for\"\n}}\n", sock.display())).unwrap();
+    std::fs::write(dir.join("settings.conf"), "").unwrap();
+    let old = format!("# my own\n\n# BEGIN Argentum: the Unix sockets the main config listens on (kept by Argentum)\nlisten {},0666 to self\n# END Argentum\n", sock.display());
+    std::fs::write(dir.join("socks"), old).unwrap();
+    let p = Proxy { child: run_again(&dir), https: 0, http: 0, dir };
+    assert!(listens(&sock));
+    assert_eq!(std::fs::read_to_string(p.dir.join("socks")).unwrap(), "# my own\n");
+    // Three hundred at once, more than the workers take in one turn, each with a client of its own.
+    let mut held = Vec::new();
+    for i in 0..300u16 {
+        let sock = sock.clone();
+        held.push(tokio::spawn(async move {
+            let client = format!("198.51.{}.{}", 100 + i / 250, 1 + i % 250);
+            // As Xray's fallback with xver 1: the PROXY line, then the client's TLS as it came.
+            let io = unix_tls(&sock, "h2", format!("PROXY TCP4 {client} 10.0.0.1 51000 443\r\n").as_bytes()).await.unwrap();
+            let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, ClientBody>(TokioExecutor::new(), TokioIo::new(io)).await.unwrap();
+            tokio::spawn(conn);
+            let r = send.send_request(get("https://a.test/")).await.unwrap();
+            assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), format!("{client} {client}"));
+            send
+        }));
+    }
+    let mut open = Vec::new();
+    for h in held {
+        open.push(h.await.unwrap());
+    }
+    assert!(held_files(p.child.id()) > 300, "all open");
+    assert_eq!(tcp_sockets(p.child.id()), 0);
+}
+
+fn held_files(pid: u32) -> usize {
+    held(pid).0
+}
+
+/// The client on a Unix socket is whom the PROXY header names, for lists, limits, counts and
+/// headers to upstreams alike. No header: nothing, where it is a must. A header that names nobody
+/// is nobody's: 0.0.0.0, trusted by no list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_s_client_is_the_header_s() {
+    let site = fake_site().await;
     let conf = format!(
-        "listen unix:{} proxy-protocol\nsite a.test {{\n tls {cert} {key}\n proxy 127.0.0.1:{site}\n request-header Host $host\n request-header X-Forwarded-For $proxy_add_x_forwarded_for\n}}\n",
-        sock.display()
+        r#"http off
+listen unix:DIR/must.sock proxy-protocol
+listen unix:DIR/may.sock,0600 proxy-protocol optional
+listen unix:DIR/plain.sock mode 0640
+proxy-protocol from 10.0.0.0/8 timeout 1s
+trust 0.0.0.0/0 127.0.0.0/8
+client-ip-header X-Client
+tls CERT KEY
+geo $remote_addr $listed {{ default no; 203.0.113.0/24 yes; 2001:db8::/32 six; 127.0.0.0/8 own }}
+site a.test {{
+    count "ip $remote_addr"
+    if $listed = own {{ return 444 }}
+    route = /ip {{ respond 200 "ip=$remote_addr port=$server_port addr=$server_addr list=$listed" }}
+    route = /rate {{ rate-limit 1/m burst 1 nodelay zone r status 503; respond 200 ok }}
+    route = /assets/v3/connect {{ conn-limit 1 zone c status 503; proxy 127.0.0.1:{site} }}
+    route / {{ proxy 127.0.0.1:{site} }}
+}}
+"#
     );
-    let cf = dir.join("argentum.conf");
-    std::fs::write(&cf, conf).unwrap();
-    let sf = dir.join("argentum").join("unix-sockets");
-    std::fs::create_dir_all(sf.parent().unwrap()).unwrap();
-    std::fs::write(&sf, "# my own\n").unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_argentum")).args(["run", "--config", cf.to_str().unwrap(), "--sockets", sf.to_str().unwrap(), "--workers", "2"]).stderr(Stdio::inherit()).spawn().unwrap();
-    let p = Proxy { child, https: 0, http: 0, dir };
-    for _ in 0..100 {
-        if sock.exists() {
+    let p = run_conf(&conf, "status_listen unix:DIR/status.sock\n", None);
+    let (must, may, plain) = (p.dir.join("must.sock"), p.dir.join("may.sock"), p.dir.join("plain.sock"));
+    assert!(listens(&must) && listens(&may) && listens(&plain));
+    use std::os::unix::fs::PermissionsExt;
+    for (s, mode) in [(&must, 0o666), (&may, 0o600), (&plain, 0o640)] {
+        assert_eq!(std::fs::metadata(s).unwrap().permissions().mode() & 0o777, mode);
+    }
+    // Without the header: nothing back, and closed at once; a header that never ends, in time.
+    for first in [client_hello("a.test"), b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n".to_vec(), b"PROXY TCP4 nonsense\r\n".to_vec(), b"PROXYnot".to_vec()] {
+        assert_eq!(unix_raw(&must, &first, Duration::from_millis(700)).await.as_deref(), Some(&b""[..]), "{:?}", String::from_utf8_lossy(&first[..8]));
+    }
+    for first in [&b""[..], b"PROXY TC", &from_client(2, 1)[..14]] {
+        let t = std::time::Instant::now();
+        assert_eq!(unix_raw(&must, first, Duration::from_secs(4)).await.as_deref(), Some(&b""[..]), "{first:?}");
+        assert!(t.elapsed() > Duration::from_millis(800), "{first:?}: {:?}", t.elapsed());
+    }
+    // The client it names, by v1 and v2, IPv4 and IPv6, on each of the sockets, whatever
+    // `proxy-protocol from` says of networks.
+    let body = |s: &std::path::Path, h: Vec<u8>| {
+        let s = s.to_path_buf();
+        async move { unix_text(&s, &h, "/ip", &[]).await.unwrap().1 }
+    };
+    for s in [&must, &may, &plain] {
+        for v in [1, 2] {
+            assert_eq!(body(s, from_client(v, 5)).await, "ip=203.0.113.5 port= addr=unix: list=yes", "v{v}");
+        }
+    }
+    assert_eq!(body(&must, b"PROXY TCP6 2001:db8::7 2001:db8::1 4000 443\r\n".to_vec()).await, "ip=2001:db8::7 port= addr=unix: list=six");
+    // A header that names nobody, or none where it may be missing: no one's address, not this
+    // machine's, and what the client says of itself is not believed though all are trusted.
+    let v2 = |cmd: u8, fam: u8, body: &[u8]| [&b"\r\n\r\n\0\r\nQUIT\n"[..], &[cmd, fam, 0, body.len() as u8], body].concat();
+    let nobody = "ip=0.0.0.0 port= addr=unix: list=no";
+    for h in [v2(0x20, 0, &[]), v2(0x20, 0x11, &[127, 0, 0, 1, 127, 0, 0, 1, 1, 1, 1, 1]), v2(0x21, 0, &[]), v2(0x21, 0x31, &[0; 216]), b"PROXY UNKNOWN\r\n".to_vec()] {
+        let got = unix_text(&must, &h, "/ip", &[("x-client", "203.0.113.5")]).await.unwrap().1;
+        assert_eq!(got, nobody, "{h:?}");
+    }
+    for s in [&may, &plain] {
+        assert_eq!(unix_text(s, b"", "/ip", &[("x-client", "203.0.113.5")]).await.unwrap().1, nobody);
+    }
+    // Named, it may be one of the trusted, who name another; and a list may drop it.
+    assert!(unix_text(&must, &from_client(1, 5), "/ip", &[("x-client", "192.0.2.9")]).await.unwrap().1.starts_with("ip=192.0.2.9 "));
+    assert!(unix_text(&must, b"PROXY TCP4 127.0.0.1 127.0.0.1 1 1\r\n", "/ip", &[]).await.is_err());
+    // The upstream gets it.
+    let mut c = unix_h1(&must, &from_client(2, 6)).await.unwrap();
+    let r = c.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.unwrap();
+    assert_eq!(r.headers()["x-seen-xff"], "203.0.113.6");
+    // Limits are each client's own.
+    let mut got = Vec::new();
+    for n in [7, 7, 7, 8] {
+        got.push(unix_text(&must, &from_client(1, n), "/rate", &[]).await.unwrap().0);
+    }
+    assert_eq!(got, [200, 200, 503, 200]);
+    let tunnel = unix_tunnel(&must, &from_client(1, 9)).await;
+    let up = [("connection", "Upgrade"), ("upgrade", "websocket")];
+    assert_eq!(unix_text(&must, &from_client(1, 9), "/assets/v3/connect", &up).await.unwrap().0, 503);
+    unix_tunnel(&must, &from_client(1, 10)).await;
+    drop(tunnel);
+    let waf: serde_json::Value = serde_json::from_str(&unix_get(&p.dir.join("status.sock"), "/waf").await).unwrap();
+    assert_eq!((&waf["waf"]["ip 203.0.113.7"], &waf["waf"]["ip 203.0.113.9"], &waf["waf"]["ip 127.0.0.1"]), (&3.into(), &2.into(), &1.into()), "{waf}");
+}
+
+/// A Unix socket's file: one left by a kill is replaced; one somebody listens on is not taken, and
+/// a file that is no socket stays, both an error at the start; a stop removes its own file, at
+/// once, and not the one a new process has made meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_s_file_lives_with_its_process() {
+    let site = fake_site().await;
+    let conf = format!("listen unix:DIR/site.sock proxy-protocol\ntls CERT KEY\nsite a.test {{\n route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n respond 200 hi\n}}\n");
+    let mut p = run_conf(&conf, "stop_grace 20s\n", None);
+    let sock = p.dir.join("site.sock");
+    let answers = || async { unix_text(&sock, &from_client(1, 1), "/", &[]).await.is_ok_and(|r| r.1 == "hi") };
+    assert!(listens(&sock) && answers().await);
+    // Another process with the same config: it ends with an error, the first one serves on.
+    let first = inode(&sock);
+    let mut other = run_again(&p.dir);
+    let status = tokio::task::spawn_blocking(move || other.wait().unwrap()).await.unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(inode(&sock) == first && answers().await);
+    // Killed: its file stays, and the next one takes the place.
+    p.child.kill().unwrap();
+    p.child.wait().unwrap();
+    assert!(sock.exists() && !answers().await);
+    p.child = run_again(&p.dir);
+    assert!(listens(&sock) && answers().await);
+    // Stopped with a tunnel open: the file goes at once, the tunnel lives on, a new process takes
+    // the path, and the old one's end leaves it alone.
+    let mut tunnel = unix_tunnel(&sock, &from_client(1, 1)).await;
+    signal(p.child.id(), "-TERM");
+    for _ in 0..50 {
+        if !sock.exists() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let text = std::fs::read_to_string(&sf).unwrap();
-    assert!(text.starts_with("# my own\n"), "{text}");
-    assert!(text.contains(&format!("listen {},0666 to self", sock.display())), "{text}");
+    assert!(!sock.exists());
+    let mut old = std::mem::replace(&mut p.child, run_again(&p.dir));
+    assert!(listens(&sock) && answers().await);
+    let new = inode(&sock);
+    assert!(old.try_wait().unwrap().is_none() && echoes(&mut tunnel, b"still here").await);
+    drop(tunnel);
+    let status = tokio::task::spawn_blocking(move || old.wait().unwrap()).await.unwrap();
+    assert!(status.success());
+    assert!(inode(&sock) == new && answers().await);
+    // Its own file replaced by another's, the old way: left to them.
+    std::fs::remove_file(&sock).unwrap();
+    let theirs = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    signal(p.child.id(), "-TERM");
+    assert!(ended(&mut p, Duration::from_secs(5)).is_some());
+    assert!(sock.exists());
+    drop(theirs);
+    // A file that is no socket.
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::write(&sock, "mine").unwrap();
+    let mut other = run_again(&p.dir);
+    let status = tokio::task::spawn_blocking(move || other.wait().unwrap()).await.unwrap();
+    assert_eq!((status.code(), std::fs::read(&sock).unwrap()), (Some(1), b"mine".to_vec()));
+}
 
-    // As Xray's fallback with xver 1: the PROXY line, then the client's TLS as it came.
-    let mut u = tokio::net::UnixStream::connect(&sock).await.unwrap();
-    u.write_all(b"PROXY TCP4 198.51.100.7 10.0.0.1 51000 443\r\n").await.unwrap();
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth();
-    c.alpn_protocols = vec![b"h2".to_vec()];
-    let t = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(rustls_pki_types::ServerName::try_from("a.test").unwrap(), u).await.unwrap();
-    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, ClientBody>(TokioExecutor::new(), TokioIo::new(t)).await.unwrap();
-    tokio::spawn(conn);
-    let r = send.send_request(get("https://a.test/")).await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["x-seen-xff"], "198.51.100.7");
-    assert_eq!(r.headers()["x-seen-host"], "a.test");
-    drop(p);
+/// Reloads: the socket goes on listening, not one connection refused, and its tunnels go on; its
+/// mode and PROXY mark change in place; one taken out of the config closes with its file, its
+/// tunnels left alone, and one put in opens; a config that cannot be is refused whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn reloads_and_unix_sockets() {
+    let site = fake_site().await;
+    let tls = free_port();
+    let conf = |listens: &str| format!("http off\nlisten {tls}\n{listens}\ntls CERT KEY\nsite a.test {{\n route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n respond 200 $remote_addr\n}}\n");
+    let must = "listen unix:DIR/a.sock proxy-protocol";
+    let p = run_conf(&conf(must), "", Some(tls));
+    let (a, b) = (p.dir.join("a.sock"), p.dir.join("b.sock"));
+    let pid = p.child.id();
+    let dir = p.dir.clone();
+    let reload = |listens: &str| {
+        let d = dir.display().to_string();
+        std::fs::write(dir.join("argentum.conf"), conf(listens).replace("CERT", &format!("{d}/fullchain.pem")).replace("KEY", &format!("{d}/privkey.pem")).replace("DIR", &d)).unwrap();
+        signal(pid, "-HUP");
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert!(listens(&a));
+    let first = inode(&a);
+    let mut tunnel = unix_tunnel(&a, &from_client(2, 1)).await;
+    // Clients that come all the while, 20 reloads long.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stopped, path) = (stop.clone(), a.clone());
+    let clients = tokio::spawn(async move {
+        let mut n = 0;
+        while !stopped.load(Ordering::SeqCst) {
+            assert_eq!(unix_text(&path, &from_client(1, 2), "/", &[]).await.unwrap(), (200, "203.0.113.2".to_string()));
+            n += 1;
+        }
+        n
+    });
+    let mut before = held(pid);
+    for i in 0..20 {
+        reload(must);
+        if i == 3 {
+            before = held(pid);
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let n = clients.await.unwrap();
+    assert!(n > 50, "{n}");
+    assert_eq!(inode(&a), first);
+    assert!(echoes(&mut tunnel, b"after reloads").await);
+    let after = held(pid);
+    assert!(after.0 <= before.0 + 3 && after.1 == before.1, "{before:?} -> {after:?}");
+    // In place: the mode, the header no longer a must, and a must again.
+    use std::os::unix::fs::PermissionsExt;
+    reload("listen unix:DIR/a.sock,0600");
+    assert_eq!((inode(&a), std::fs::metadata(&a).unwrap().permissions().mode() & 0o777), (first, 0o600));
+    assert_eq!(unix_text(&a, b"", "/", &[]).await.unwrap().1, "0.0.0.0");
+    reload(must);
+    assert!(unix_text(&a, b"", "/", &[]).await.is_err());
+    // Its file taken away by somebody: a reload makes it anew.
+    std::fs::remove_file(&a).unwrap();
+    reload(must);
+    assert_eq!(unix_text(&a, &from_client(1, 3), "/", &[]).await.unwrap().1, "203.0.113.3");
+    // Another one in, the first one out, its tunnel alive.
+    reload("listen unix:DIR/b.sock proxy-protocol");
+    assert!(!a.exists());
+    assert_eq!(unix_text(&b, &from_client(1, 4), "/", &[]).await.unwrap().1, "203.0.113.4");
+    assert!(echoes(&mut tunnel, b"its socket is gone").await);
+    // From a site's to a `stream` and back, on one path.
+    reload(&format!("stream unix:DIR/b.sock to 127.0.0.1:{tls}"));
+    assert_eq!(unix_text(&b, b"", "/", &[]).await.unwrap().1, "127.0.0.1");
+    reload("listen unix:DIR/b.sock proxy-protocol");
+    assert_eq!(unix_text(&b, &from_client(1, 5), "/", &[]).await.unwrap().1, "203.0.113.5");
+    // Two on one path: the old config stays, its socket too.
+    reload(&format!("listen unix:DIR/b.sock proxy-protocol\nstream unix:DIR/b.sock to 127.0.0.1:{tls}"));
+    assert_eq!(unix_text(&b, &from_client(1, 6), "/", &[]).await.unwrap().1, "203.0.113.6");
+    // One somebody else listens on: not taken; the rest of the config serves.
+    let theirs = std::os::unix::net::UnixListener::bind(&a).unwrap();
+    reload("listen unix:DIR/a.sock proxy-protocol\nlisten unix:DIR/b.sock proxy-protocol");
+    assert_eq!(unix_text(&b, &from_client(1, 7), "/", &[]).await.unwrap().1, "203.0.113.7");
+    theirs.set_nonblocking(true).unwrap();
+    assert!(theirs.accept().is_ok(), "asked whether anyone is there");
+    drop(theirs);
+    // None at all.
+    reload("");
+    assert!(!b.exists());
+    assert_eq!(tls_text(tls, "a.test", b"", "/").await, "127.0.0.1");
+    assert!(echoes(&mut tunnel, b"to the end").await);
+}
+
+/// The timeouts, the counters and the stop hold for a Unix socket's connections as for a port's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unix_socket_s_connections_are_timed_counted_and_stopped() {
+    let site = fake_site().await;
+    let conf = format!("listen unix:DIR/site.sock proxy-protocol\ntls CERT KEY\nsite a.test {{\n route = /assets/v3/connect {{ proxy 127.0.0.1:{site} }}\n respond 200 hi\n}}\n");
+    let mut p = run_conf(&conf, "status_listen unix:DIR/status.sock\nidle_timeout 2s\nheader_read_timeout 1s\ntls_handshake_timeout 1s\nsni_peek_timeout 1s\nmax_connections 5\nstop_grace 20s\n", None);
+    let (sock, status) = (p.dir.join("site.sock"), p.dir.join("status.sock"));
+    assert!(listens(&sock));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let counts = |status: std::path::PathBuf| async move {
+        let t = unix_get(&status, "/").await;
+        t.split_whitespace().filter_map(|w| w.parse::<u64>().ok()).collect::<Vec<_>>()
+    };
+    let start = counts(status.clone()).await;
+    assert_eq!(start[0], 0, "{start:?}");
+    let within = Duration::from_secs(10);
+    let mut tunnel = unix_tunnel(&sock, &from_client(1, 1)).await;
+    // Idle with no request ever; a handshake that stops after the hello, and in the middle of it.
+    let quiet = tokio::spawn(closes_in(unix_tls(&sock, "h2", &from_client(1, 2)).await.unwrap(), within));
+    let part = |n: usize| {
+        let (sock, bytes) = (sock.clone(), [from_client(2, 3), client_hello("a.test")[..n].to_vec()].concat());
+        async move {
+            let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            s.write_all(&bytes).await.unwrap();
+            closes_in(s, Duration::from_secs(10)).await
+        }
+    };
+    let (hello, half) = (tokio::spawn(part(client_hello("a.test").len())), tokio::spawn(part(60)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = counts(status.clone()).await;
+    assert_eq!((now[0], now[1] - start[1], now[2] - start[2], now[3] - start[3]), (4, 4, 4, 1), "{start:?} -> {now:?}");
+    // max_connections: the sixth is closed at once.
+    let fifth = unix_h1(&sock, &from_client(1, 4)).await.unwrap();
+    assert_eq!(unix_raw(&sock, &from_client(1, 5), Duration::from_millis(500)).await.as_deref(), Some(&b""[..]));
+    drop(fifth);
+    let took = |d: Option<Duration>| d.expect("closed").as_secs_f32();
+    let (quiet, hello, half) = (took(quiet.await.unwrap()), took(hello.await.unwrap()), took(half.await.unwrap()));
+    assert!((0.8..9.0).contains(&quiet) && (0.8..2.5).contains(&hello) && (0.8..3.5).contains(&half), "{quiet} {hello} {half}");
+    // The tunnel, quiet for longer than idle_timeout, is there, the one connection left.
+    assert!(echoes(&mut tunnel, b"quiet").await);
+    assert_eq!(counts(status.clone()).await[0], 1);
+    // A stop waits for it, and for nothing else.
+    let mut idle = unix_h1(&sock, &from_client(1, 6)).await.unwrap();
+    assert_eq!(idle.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.unwrap().status(), 200);
+    signal(p.child.id(), "-TERM");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!sock.exists() && p.child.try_wait().unwrap().is_none());
+    assert!(echoes(&mut tunnel, b"during the stop").await);
+    assert!(idle.send_request(Request::get("/").header("host", "a.test").body(empty()).unwrap()).await.is_err());
+    drop(tunnel);
+    assert!(ended(&mut p, Duration::from_secs(5)).expect("ends once the tunnel does") < Duration::from_secs(3));
+}
+
+/// `validate` names what a Unix socket cannot be beside.
+#[test]
+fn a_unix_socket_s_mistakes_are_named() {
+    let dir = std::env::temp_dir().join(format!("argentum-uv-{}", free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key) = certs(&dir);
+    let f = |n: &str| dir.join(n).display().to_string();
+    let site = format!("tls {cert} {key}\nsite a.test {{ respond 200 }}\n");
+    let on = "listen unix:/run/argentum/site.sock proxy-protocol\n";
+    let run = |conf: &str, settings: &str, socks: &str| {
+        for (n, t) in [("argentum.conf", conf), ("settings.conf", settings), ("socks", socks)] {
+            std::fs::write(dir.join(n), t).unwrap();
+        }
+        let o = Command::new(env!("CARGO_BIN_EXE_argentum")).args(["validate", "--config", &f("argentum.conf"), "--settings", &f("settings.conf"), "--sockets", &f("socks")]).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    assert!(run(&format!("{on}{site}"), "", "").0);
+    for (conf, settings, socks, says) in [
+        (format!("{on}{site}"), "", "listen /run/argentum/site.sock to 127.0.0.1:1\n", "the file of sockets"),
+        (format!("{on}{site}"), "status_listen unix:/run/argentum/site.sock\n", "", "status_listen"),
+        (format!("{on}{site}stream unix:/run/argentum/site.sock to 127.0.0.1:1\n"), "", "", "`stream`"),
+        (format!("{on}site _ {{\n tls off\n listen 127.0.0.1:8080 http\n respond 200\n}}\n"), "", "", "no site with TLS"),
+        (format!("listen unix:/run/argentum/site.sock quic\n{site}"), "", "", "argentum.conf:1: "),
+    ] {
+        let (ok, err) = run(&conf, settings, socks);
+        assert!(!ok && err.contains(says), "{says}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// `stream` with `sni`: a TCP port that picks where a connection goes by the name in its TLS hello

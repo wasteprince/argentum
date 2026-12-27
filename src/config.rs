@@ -433,12 +433,17 @@ pub struct Front {
     pub client_ip_headers: Vec<String>,
 }
 
-/// A Unix socket a site listens on (nginx's `listen unix:...`, Caddy's `bind unix//...`):
-/// Argentum makes it as a socket of unix-sockets that feeds its own TLS port.
+/// A Unix socket the sites listen on (nginx's `listen unix:...`, Caddy's `bind unix//...`), TLS
+/// as on the ports (src/unix.rs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnixListen {
+    /// The file, or `@name` / `@@name` for an abstract socket.
     pub path: String,
+    /// The file's mode; none for an abstract one.
     pub mode: Option<u32>,
+    /// `proxy-protocol`: a connection without the header is closed without a word. Without the
+    /// mark, or with `proxy-protocol optional`, the header is taken if it is there.
+    pub proxy_required: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -473,8 +478,9 @@ pub struct Config {
     pub redirect: Option<Respond>,
     /// Unix sockets the sites listen on.
     pub unix_listens: Vec<UnixListen>,
-    /// The sites listen on Unix sockets only: the TLS port is the proxy's own, on 127.0.0.1,
-    /// and 443 stays free (for Xray's REALITY in front, which falls back to the socket).
+    /// The sites listen on Unix sockets or QUIC ports only: 443 stays free on TCP (for Xray's
+    /// REALITY in front, which falls back to the socket). A TLS port, where one is needed at all
+    /// (`to self`), is the proxy's own, on 127.0.0.1.
     pub https_local: bool,
     /// Sockets passed on as they are that the config itself names (HAProxy's mode tcp).
     pub streams: Vec<crate::sockets::Socket>,
@@ -615,8 +621,10 @@ pub fn merge(list: Vec<(String, Config)>) -> Result<Config, String> {
             }
         }
         for u in c.unix_listens {
-            if !out.unix_listens.iter().any(|x| x.path == u.path) {
-                out.unix_listens.push(u);
+            match out.unix_listens.iter().find(|x| x.path == u.path) {
+                Some(x) if *x != u => return Err(format!("listen unix:{}: two different ones ({first_name}, {name})", u.path)),
+                Some(_) => {}
+                None => out.unix_listens.push(u),
             }
         }
         for st in c.streams {

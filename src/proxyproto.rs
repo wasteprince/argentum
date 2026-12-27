@@ -6,7 +6,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
+
+use crate::sock::Peek;
 
 const V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 
@@ -25,11 +26,11 @@ pub enum Header {
 
 /// Reads the PROXY header at the start of the stream, if one is there. Nothing is read past the
 /// header, so the TLS handshake (or the request) that follows is untouched.
-pub async fn read_header(s: &mut TcpStream, wait: Duration) -> io::Result<Header> {
+pub async fn read_header<S: Peek>(s: &mut S, wait: Duration) -> io::Result<Header> {
     tokio::time::timeout(wait, read_inner(s)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no PROXY header in time"))?
 }
 
-async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
+async fn read_inner<S: Peek>(s: &mut S) -> io::Result<Header> {
     // Enough of the start to tell: "PROXY" (v1), the v2 signature, or a TLS record (no header).
     let mut head = [0u8; 12];
     loop {
@@ -56,7 +57,7 @@ async fn read_inner(s: &mut TcpStream) -> io::Result<Header> {
     }
 }
 
-async fn read_v1(s: &mut TcpStream) -> io::Result<Header> {
+async fn read_v1<S: Peek>(s: &mut S) -> io::Result<Header> {
     let mut line = Vec::with_capacity(108);
     let mut b = [0u8; 1];
     loop {
@@ -82,7 +83,7 @@ async fn read_v1(s: &mut TcpStream) -> io::Result<Header> {
     }
 }
 
-async fn read_v2(s: &mut TcpStream) -> io::Result<Header> {
+async fn read_v2<S: Peek>(s: &mut S) -> io::Result<Header> {
     let mut h = [0u8; 16];
     s.read_exact(&mut h).await?;
     if h[..12] != V2_SIG || h[12] >> 4 != 2 {
@@ -164,7 +165,7 @@ fn to6(ip: IpAddr) -> [u8; 16] {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     async fn through(prefix: &[u8]) -> (Header, Vec<u8>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
