@@ -91,6 +91,14 @@ fn cloudflare_token() -> Result<String, String> {
         }
     }
     let path = crate::tuning::get().env_file.clone();
+    // The token can change DNS of the whole zone: said once if others may read the file.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            SAID.call_once(|| crate::log::error("env_file", &format!("{path}: others may read the token (chmod 600)")));
+        }
+    }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e} (нужен CLOUDFLARE_API_TOKEN=…)"))?;
     let env = read_env(&text);
     TOKEN_KEYS.iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty()).cloned()).ok_or_else(|| format!("{path}: нет CLOUDFLARE_API_TOKEN"))
@@ -194,7 +202,10 @@ async fn account() -> Result<Account, String> {
 fn write_private(path: &str, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| format!("{path}: {e}"))?;
+    // A file left there (by a run that stopped halfway) keeps its own mode when opened: it goes
+    // first, so the key is only ever written into a file made 600 now.
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| format!("{path}: {e}"))?;
     f.write_all(data).map_err(|e| format!("{path}: {e}"))
 }
 

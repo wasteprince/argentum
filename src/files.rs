@@ -43,11 +43,17 @@ pub enum Found {
     Missing,
 }
 
-/// The URI's file under a base: decoded, nothing above the base.
-pub fn path_of(base: &str, rel: &str) -> Option<PathBuf> {
-    let rel = percent_decode(rel)?;
+/// The URI's file under a base, nothing above it. The URI is already decoded and normalized
+/// (uri::normalized): it is not decoded again, so `%252e` stays a name with a percent sign. Its
+/// bytes are the name's, UTF-8 or not, as nginx opens them.
+pub fn path_of(base: &str, rel: impl AsRef<[u8]>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let rel = rel.as_ref();
+    if rel.contains(&0) {
+        return None;
+    }
     let mut p = PathBuf::from(base);
-    for c in Path::new(&rel).components() {
+    for c in Path::new(std::ffi::OsStr::from_bytes(rel)).components() {
         match c {
             Component::Normal(s) => p.push(s),
             Component::RootDir | Component::CurDir => {}
@@ -57,36 +63,13 @@ pub fn path_of(base: &str, rel: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    if !s.contains('%') {
-        return Some(s.to_string());
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let h = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    let s = String::from_utf8(out).ok()?;
-    if s.contains('\0') {
-        return None;
-    }
-    Some(s)
-}
-
 impl Files {
-    /// The file a URI names.
-    pub fn locate(&self, uri: &str) -> Option<PathBuf> {
+    /// The file a URI (its bytes) names.
+    pub fn locate(&self, uri: impl AsRef<[u8]>) -> Option<PathBuf> {
+        let uri = uri.as_ref();
         match (&self.alias, &self.root) {
             (Some(a), _) => {
-                let rest = uri.strip_prefix(self.prefix.as_str()).unwrap_or(uri);
+                let rest = uri.strip_prefix(self.prefix.as_bytes()).unwrap_or(uri);
                 path_of(a, rest)
             }
             (None, Some(r)) => path_of(r, uri),
@@ -95,12 +78,13 @@ impl Files {
     }
 
     /// Look for a URI's file: a directory's index, or the directory itself.
-    pub fn find(&self, uri: &str) -> Found {
+    pub fn find(&self, uri: impl AsRef<[u8]>) -> Found {
+        let uri = uri.as_ref();
         let Some(p) = self.locate(uri) else { return Found::Missing };
         match std::fs::metadata(&p) {
             Ok(m) if m.is_file() => Found::File(p),
             Ok(m) if m.is_dir() => {
-                if !uri.ends_with('/') {
+                if !uri.ends_with(b"/") {
                     return Found::Slash;
                 }
                 for i in &self.index {
@@ -394,8 +378,13 @@ mod tests {
         assert_eq!(http_date(UNIX_EPOCH + Duration::from_secs(784111777)), "Sun, 06 Nov 1994 08:49:37 GMT");
         assert_eq!(path_of("/srv", "/a/b.html").unwrap(), PathBuf::from("/srv/a/b.html"));
         assert!(path_of("/srv", "/a/../../etc/passwd").is_none());
-        assert!(path_of("/srv", "/a/%2e%2e/%2e%2e/etc").is_none());
-        assert_eq!(path_of("/srv", "/a%20b").unwrap(), PathBuf::from("/srv/a b"));
+        // Decoded once, before: a second escape is a name, not a step up.
+        assert_eq!(path_of("/srv", "/a/%2e%2e/x").unwrap(), PathBuf::from("/srv/a/%2e%2e/x"));
+        assert_eq!(path_of("/srv", "/a b").unwrap(), PathBuf::from("/srv/a b"));
+        // Bytes that are not UTF-8: the name's own, not U+FFFD.
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(path_of("/srv", b"/x\xff").unwrap().as_os_str().as_bytes(), b"/srv/x\xff");
+        assert!(path_of("/srv", b"/x\0").is_none());
         assert_eq!(type_of(Path::new("x.CSS"), ""), "text/css");
         let f = Files { alias: Some("/data/".into()), prefix: "/static/".into(), ..Default::default() };
         assert_eq!(f.locate("/static/x.js").unwrap(), PathBuf::from("/data/x.js"));

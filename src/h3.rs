@@ -217,14 +217,14 @@ async fn connection(conn: quinn::Connection, port: u16, routes: Arc<arc_swap::Ar
     let sni = conn.handshake_data().and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|h| h.server_name.clone());
     let local = SocketAddr::new(conn.local_ip().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()), port);
     let compiled = routes.load_full();
-    let trusted = compiled.cfg.front.trusted.iter().any(|n| n.contains(peer.ip()));
+    let trusted = crate::config::trusts(&compiled.cfg.front.trusted, peer.ip());
     drop(compiled);
     // HTTP/3 asks for no client certificate: a site that wants one is not served here.
     if crate::tls::MTLS.load().get(sni.as_deref()).is_some() {
         conn.close(quinn::VarInt::from_u32(0x0101), b"client certificate needed: use HTTP/1.1 or HTTP/2");
         return;
     }
-    let c = Arc::new(crate::proxy::Conn { peer, local, trusted, sni, client_cert: None });
+    let c = Arc::new(crate::proxy::Conn { peer, local, trusted, local_peer: crate::config::is_local(peer.ip(), None), sni, client_cert: None });
     let watch = crate::h3io::Watch::default();
     let closed = conn.clone();
     let Ok(mut h3c) = h3::server::Connection::<_, Bytes>::new(crate::h3io::Connection::new(conn, watch.clone())).await else { return };

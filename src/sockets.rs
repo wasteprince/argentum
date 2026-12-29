@@ -14,7 +14,8 @@
 //! `to self`: into Argentum's own TLS port. The sockets the sites listen on (`listen unix:` in
 //! argentum.conf) are not here: src/unix.rs.
 //! Options: `proxy_protocol v1|v2` sends the client's address first; `accept_proxy` takes it
-//! from a balancer in front (TCP only); `mode 0660` for a Unix socket's file.
+//! from a balancer in front (TCP only), believed from the config's `proxy-protocol from` and
+//! this machine (ACCEPT_FROM); `mode 0660` for a Unix socket's file.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,6 +40,13 @@ pub enum Addr {
 
 /// The port `self` is: Argentum's TLS port, set once it listens; 0: it has none.
 pub static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(443);
+
+/// Whom `accept_proxy` believes a PROXY header from (config::vouches): the networks of the
+/// config's `proxy-protocol from`, and this machine. From anyone else the header is read and
+/// the connection's own address goes on: a relay to a port that trusts it (Argentum's own TLS
+/// port trusts this machine) must not pass on an address it did not check.
+pub static ACCEPT_FROM: std::sync::LazyLock<arc_swap::ArcSwap<Vec<crate::config::Net>>> = std::sync::LazyLock::new(Default::default);
+
 /// Connections passed on now (the stop waits for them, up to stop_grace).
 pub static OPEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -389,8 +397,8 @@ fn bind(s: &Socket) -> std::io::Result<(Listener, Option<crate::unix::File>)> {
 }
 
 /// A connection taken: its stream (or the raw TCP one, its PROXY header still to read), the
-/// client, the address it came to.
-type Accepted = (Box<dyn Io>, SocketAddr, SocketAddr, Option<TcpStream>);
+/// client (none for a Unix socket's: it has no address), the address it came to.
+type Accepted = (Box<dyn Io>, Option<SocketAddr>, SocketAddr, Option<TcpStream>);
 
 async fn serve(l: Listener, s: Arc<Socket>) {
     let next = Arc::new(AtomicUsize::new(0));
@@ -400,15 +408,12 @@ async fn serve(l: Listener, s: Arc<Socket>) {
                 c.set_nodelay(true).ok();
                 let local = c.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
                 if s.accept_proxy || !s.sni.is_empty() {
-                    (Box::new(tokio::io::empty()) as Box<dyn Io>, peer, local, Some(c))
+                    (Box::new(tokio::io::empty()) as Box<dyn Io>, Some(peer), local, Some(c))
                 } else {
-                    (Box::new(c) as Box<dyn Io>, peer, local, None)
+                    (Box::new(c) as Box<dyn Io>, Some(peer), local, None)
                 }
             }),
-            Listener::Unix(u) => u.accept().await.map(|(c, _)| {
-                let zero = SocketAddr::from(([0, 0, 0, 0], 0));
-                (Box::new(c) as Box<dyn Io>, zero, zero, None)
-            }),
+            Listener::Unix(u) => u.accept().await.map(|(c, _)| (Box::new(c) as Box<dyn Io>, None, SocketAddr::from(([0, 0, 0, 0], 0)), None)),
         };
         let (client, mut peer, local, raw) = match accepted {
             Ok(x) => x,
@@ -432,7 +437,8 @@ async fn serve(l: Listener, s: Arc<Socket>) {
                     if s.accept_proxy {
                         // HAProxy's accept-proxy: a connection without the header is closed.
                         match crate::proxyproto::read_header(&mut t, crate::tuning::for_streams().proxy_protocol_timeout).await {
-                            Ok(crate::proxyproto::Header::Client(a)) => peer = a,
+                            Ok(crate::proxyproto::Header::Client(a)) if peer.is_some_and(|p| crate::config::vouches(&ACCEPT_FROM.load(), p.ip())) => peer = Some(a),
+                            Ok(crate::proxyproto::Header::Client(_)) => {}
                             Ok(crate::proxyproto::Header::Local) => {}
                             Ok(crate::proxyproto::Header::Missing) | Err(_) => return,
                         }
@@ -458,7 +464,7 @@ async fn serve(l: Listener, s: Arc<Socket>) {
             let start = if s.by_source {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                peer.ip().hash(&mut h);
+                peer.map(|p| p.ip()).hash(&mut h);
                 h.finish() as usize
             } else {
                 i
@@ -475,8 +481,16 @@ async fn serve(l: Listener, s: Arc<Socket>) {
                 }
             }
             let Some(mut up) = up else { return };
-            if pp > 0 && up.write_all(&crate::proxyproto::header(pp, peer, local)).await.is_err() {
-                return;
+            if pp > 0 {
+                // A Unix socket's client has no address: LOCAL (UNKNOWN in v1), which names
+                // nobody, as nginx sends; the TLS port then takes the connection as this machine's.
+                let head = match peer {
+                    Some(c) => crate::proxyproto::header(pp, c, local),
+                    None => crate::proxyproto::local(pp),
+                };
+                if up.write_all(&head).await.is_err() {
+                    return;
+                }
             }
             let mut client = client;
             let buf = crate::tuning::for_streams().tunnel_buffer;

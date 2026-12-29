@@ -40,6 +40,7 @@ mod tuning;
 mod tls;
 mod unix;
 mod upstream;
+mod uri;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,7 +176,9 @@ fn unix_checked(cfg: &config::Config, socks: &[sockets::Socket]) -> Result<(), S
 }
 
 /// The sockets passed on as they are: unix-sockets' and the config's.
+/// Their accept_proxy believes the config's `proxy-protocol from` (and this machine).
 fn wanted_sockets(a: &Args, cfg: &config::Config) -> Vec<sockets::Socket> {
+    sockets::ACCEPT_FROM.store(Arc::new(cfg.front.proxy_protocol.clone().unwrap_or_default()));
     match sockets::load(&a.sockets) {
         Ok(mut list) => {
             // HAProxy's mode tcp frontends: the config's own sockets, after the file's.
@@ -209,7 +212,12 @@ fn main() {
         "settings" => print!("{}", settings()),
         "modes" => print!("{}", modes()),
         "validate" => match load(&a) {
-            Ok((cfg, _)) => println!("Valid configuration: {} sites, {} passed-on sockets ({})", cfg.sites.len(), cfg.streams.len(), names(&a)),
+            Ok((cfg, _)) => {
+                for w in config::warnings(&cfg) {
+                    eprintln!("Warning: {w}");
+                }
+                println!("Valid configuration: {} sites, {} passed-on sockets ({})", cfg.sites.len(), cfg.streams.len(), names(&a))
+            }
             Err(e) => {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
@@ -323,6 +331,8 @@ fn raise_nofile(want: u64) {
 /// No transparent huge pages for the process: where the system gives them to all
 /// (transparent_hugepage/enabled: always), a few KB used in each 2 MB keep the whole of it.
 fn no_huge_pages() {
+    // Linux only (prctl); elsewhere there is nothing to turn off.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
     }

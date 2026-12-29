@@ -268,7 +268,31 @@ fn zone_counts(c: &crate::limits::Counts, conn: bool) -> Value {
 
 /// One API request.
 pub async fn serve(req: Request<Incoming>) -> Result<Resp, std::convert::Infallible> {
+    if let Some(Some(t)) = TOKEN.get() {
+        let got = req.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        if !got.is_some_and(|g| crate::auth::eq_ct(g.trim().as_bytes(), t.as_bytes())) {
+            let mut r = error(StatusCode::UNAUTHORIZED, "Unauthorized", "a token is needed (Authorization: Bearer)");
+            r.headers_mut().insert(http::header::WWW_AUTHENTICATE, http::HeaderValue::from_static("Bearer"));
+            return Ok(r);
+        }
+    }
     Ok(route(req).await.unwrap_or_else(|e| e))
+}
+
+/// The token the API asks for (api_token_file), read once at start; None inside: none asked.
+static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Whether a write may go: not from a page in a browser (it would send Origin, or a form's body
+/// type), so that a site the admin has open cannot change the servers through a local API.
+fn write_allowed(req: &Request<Incoming>) -> Result<(), Resp> {
+    if req.headers().contains_key(http::header::ORIGIN) || req.headers().contains_key("sec-fetch-site") {
+        return Err(error(StatusCode::FORBIDDEN, "Forbidden", "writes are not taken from browsers"));
+    }
+    let json = req.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("application/json"));
+    if matches!(*req.method(), Method::POST | Method::PATCH) && !json {
+        return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "UnsupportedMediaType", "the body must be application/json"));
+    }
+    Ok(())
 }
 
 async fn route(req: Request<Incoming>) -> Result<Resp, Resp> {
@@ -294,6 +318,9 @@ async fn route(req: Request<Incoming>) -> Result<Resp, Resp> {
     let rest = &parts[2..];
     if m != Method::GET && m != Method::HEAD && !write {
         return Err(error(StatusCode::METHOD_NOT_ALLOWED, "MethodDisabled", "write access is off (settings.conf: api_write on)"));
+    }
+    if m != Method::GET && m != Method::HEAD {
+        write_allowed(&req)?;
     }
     match (m.clone(), rest) {
         (_, []) => Ok(reply(StatusCode::OK, &json!(["nginx", "connections", "ssl", "http"]))),
@@ -502,7 +529,38 @@ pub fn metrics() -> String {
 
 /// Runs the API where settings.conf's api_listen says: `host:port` or `unix:/path`.
 pub fn start(rt: &tokio::runtime::Handle, at: &str) -> Result<(), String> {
-    listen(rt, "api_listen", at, None, serve)
+    let t = crate::tuning::get();
+    let token = match &t.api_token_file {
+        Some(path) => Some(read_token(path)?),
+        None => None,
+    };
+    // On TCP: anyone who reaches the port. A token, unless it is loopback and read only.
+    if !at.starts_with("unix:") && token.is_none() {
+        let addr: std::net::SocketAddr = at.parse().map_err(|_| format!("api_listen {at}: host:port or unix:/path"))?;
+        if !addr.ip().is_loopback() {
+            return Err(format!("api_listen {at}: an address others reach needs a token (settings.conf: api_token_file)"));
+        }
+        if t.api_write {
+            crate::log::info(&format!("Warning: api_listen {at}: writes without a token: any process on this machine may change the servers (settings.conf: api_token_file)"));
+        }
+    }
+    let _ = TOKEN.set(token);
+    // The socket: root's only.
+    listen(rt, "api_listen", at, Some(0o600), serve)
+}
+
+/// The token in a file: one line, at least 16 characters, readable by its owner only.
+fn read_token(path: &str) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("api_token_file {path}: {e}"))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!("api_token_file {path}: others may read it (chmod 600)"));
+    }
+    let t = std::fs::read_to_string(path).map_err(|e| format!("api_token_file {path}: {e}"))?.trim().to_string();
+    if t.len() < 16 || t.contains(char::is_whitespace) {
+        return Err(format!("api_token_file {path}: one token of 16 characters or more"));
+    }
+    Ok(t)
 }
 
 /// nginx's stub_status, word for word:

@@ -59,9 +59,9 @@ pub async fn peek<S: Peek>(s: &S, wait: Duration) -> io::Result<Hello> {
 
 async fn peek_inner<S: Peek>(s: &S) -> io::Result<Hello> {
     let mut buf = vec![0u8; 5 + 16384];
-    let mut last = 0;
+    let mut n = 0;
     loop {
-        let n = s.peek(&mut buf).await?;
+        n = peek_more(s, &mut buf, n).await?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -73,12 +73,17 @@ async fn peek_inner<S: Peek>(s: &S) -> io::Result<Hello> {
             if n >= 5 + len {
                 return Ok(parse(&buf[5..5 + len]));
             }
+            // A record longer than TLS lets one be: rustls will say so.
+            if 5 + len > buf.len() {
+                return Ok(Hello::Unknown);
+            }
         }
-        if n == last {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        last = n;
     }
+}
+
+/// The start of the stream, once it holds more than `had` bytes (sock::Peek::peek_more).
+pub async fn peek_more<S: Peek>(s: &S, buf: &mut [u8], had: usize) -> io::Result<usize> {
+    s.peek_more(buf, had).await
 }
 
 /// The server name of a ClientHello handshake message (in one record).

@@ -13,11 +13,53 @@ use tokio::net::{TcpStream, UnixStream};
 /// hello.
 pub trait Peek: AsyncRead + Unpin + Sync {
     fn peek(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// The start of the stream, once it holds more than the `had` bytes already seen (fewer than
+    /// `buf` holds); 0 at its end. A part of a hello (or of a PROXY header) waits for the next
+    /// segment as a read does, woken by the socket: neither polled every few ms (CPU for a client
+    /// that sends half and waits) nor slept on (delay for one whose post-quantum hello spans
+    /// segments).
+    fn peek_more(&self, buf: &mut [u8], had: usize) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+/// How many bytes wait on the socket, left there (MSG_PEEK into a buffer never read).
+fn peeked(fd: std::os::fd::RawFd, scratch: &mut [u8]) -> io::Result<usize> {
+    let n = unsafe { libc::recv(fd, scratch.as_mut_ptr().cast(), scratch.len(), libc::MSG_PEEK) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// peek_more for a tokio socket: TCP or Unix.
+macro_rules! peek_more_impl {
+    ($s:expr, $buf:expr, $had:expr) => {{
+        let (s, buf, had) = ($s, $buf, $had);
+        if had == 0 {
+            return Peek::peek(s, buf).await;
+        }
+        let mut scratch = vec![0u8; buf.len()];
+        loop {
+            let ready = s.ready(Interest::READABLE).await?;
+            // Nothing new: the readiness is cleared, and the next segment sets it again. A
+            // segment that came after it was looked at keeps it (tokio clears only what it saw).
+            let more = s.try_io(Interest::READABLE, || match peeked(s.as_raw_fd(), &mut scratch)? {
+                n if n > had => Ok(()),
+                _ => Err(io::ErrorKind::WouldBlock.into()),
+            });
+            match more {
+                Ok(()) => return Peek::peek(s, buf).await,
+                // The peer has closed with the hello cut short: no more is coming.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && ready.is_read_closed() => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }};
 }
 
 impl Peek for TcpStream {
     fn peek(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
         TcpStream::peek(self, buf)
+    }
+    async fn peek_more(&self, buf: &mut [u8], had: usize) -> io::Result<usize> {
+        peek_more_impl!(self, buf, had)
     }
 }
 
@@ -27,6 +69,9 @@ impl Peek for UnixStream {
             let n = unsafe { libc::recv(self.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
             usize::try_from(n).map_err(|_| io::Error::last_os_error())
         })
+    }
+    async fn peek_more(&self, buf: &mut [u8], had: usize) -> io::Result<usize> {
+        peek_more_impl!(self, buf, had)
     }
 }
 
@@ -50,6 +95,12 @@ impl Peek for Sock {
         match self {
             Sock::Tcp(s) => s.peek(buf).await,
             Sock::Unix(s) => Peek::peek(s, buf).await,
+        }
+    }
+    async fn peek_more(&self, buf: &mut [u8], had: usize) -> io::Result<usize> {
+        match self {
+            Sock::Tcp(s) => s.peek_more(buf, had).await,
+            Sock::Unix(s) => s.peek_more(buf, had).await,
         }
     }
 }
